@@ -86,7 +86,7 @@ def handler(fn):
         ref = re.match(r"/start(?:@\w+)? ref(\d+)$", text or "")
         STORE.seen(tenant(ctx), uid, int(ref.group(1)) if ref else None)
         STORE.touch(tenant(ctx), uid, update.effective_user.first_name, update.effective_user.username)
-        if fn.__name__ != "on_link":  # هر دستور یا دکمه‌ای انتظارِ ورودی متنی قبلی را لغو می‌کند
+        if fn.__name__ not in ("on_link", "on_media"):  # هر دستور یا دکمه‌ای انتظارِ ورودی متنی قبلی را لغو می‌کند
             ctx.user_data.pop("ask", None)
         try:
             return await fn(update, ctx)
@@ -139,6 +139,16 @@ def menu(bot_id, uid):
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
+def enabled(event):
+    """آیا مالک این اعلان را روشن گذاشته است؟"""
+    return STORE.setting(f"notif_{event}") == "1"
+
+
+async def alert(event, bot_id, user_id, text):
+    if enabled(event):
+        await notify(bot_id, user_id, text)
+
+
 async def notify(bot_id, user_id, text):
     application = CHILDREN.get(bot_id)
     if application:
@@ -161,15 +171,10 @@ async def start(update, ctx):
 async def help_cmd(update, ctx):
     await update.message.reply_text(
         "• لینک پیام بفرست: https://t.me/name/123 یا https://t.me/c/123456/78 (فقط کانال‌های تأییدشده)\n"
-        "/account حساب من\n/prefs تنظیمات\n"
+        "/account حساب من\n/prefs تنظیمات\n/support پشتیبانی و تیکت\n"
         "• محتوای محافظت‌شده دانلود نمی‌شود.\n"
         "/quota اشتراک و سهمیه\n/history تاریخچه\n/wallet کیف پول\n/topup مبلغ کدپیگیری\n/plans خرید پلن\n"
         "/buy کدپلن کدتخفیف\n/invite لینک دعوت\n/agency درآمد و زیرمجموعه‌ها\n/withdraw مبلغ شماره‌کارت")
-
-
-@handler
-async def support(update, ctx):
-    await update.message.reply_text(STORE.setting("support") or "پشتیبانی هنوز تنظیم نشده است.")
 
 
 @handler
@@ -212,8 +217,10 @@ async def buy_cmd(update, ctx):
     if not plan:
         raise UserError("پلن پیدا نشد؛ /plans")
     code = ctx.args[1] if len(ctx.args) > 1 else None
-    STORE.buy(bot_id, uid, plan["id"], f"cmd:{bot_id}:{uid}:{update.message.message_id}", code=code)
+    pid = STORE.buy(bot_id, uid, plan["id"], f"cmd:{bot_id}:{uid}:{update.message.message_id}", code=code)
     await update.message.reply_text("✅ پلن فعال شد. /quota")
+    import sarfix_notify as notices
+    await notices.receipt(pid)
 
 
 @handler
@@ -244,7 +251,8 @@ async def withdraw_cmd(update, ctx):
 async def submit_withdrawal(update, bot_id, uid, amount, destination):
     wid = STORE.request_withdrawal(bot_id, uid, amount, destination)
     await update.effective_message.reply_text(f"درخواست برداشت #{wid} ثبت شد.")
-    await notify_staff("finance.approve", f"برداشت #{wid}: {money(amount)} ربات {bot_id} کاربر {uid} → {destination}\n"
+    if enabled("withdraw_new"):
+        await notify_staff("finance.approve", f"برداشت #{wid}: {money(amount)} ربات {bot_id} کاربر {uid} → {destination}\n"
                                  f"/ok_wd {wid} (پس از واریز)  یا  /no_wd {wid}")
 
 
@@ -254,6 +262,11 @@ async def on_link(update, ctx):
     msg = update.message
     info = core.parse_link(msg.text)
     ask = ctx.user_data.pop("ask", None)
+    # متن تیکت و پیام همگانی ممکن است لینک داشته باشد؛ دانلود حساب نمی‌شود
+    if ask and ask[0].startswith(("t_", "bc_")):
+        import sarfix_broadcast as broadcast
+        import sarfix_support as support
+        return await (support if ask[0].startswith("t_") else broadcast).on_input(update, ctx, ask)
     if ask and not info:
         if ask[0].startswith("p_"):
             import sarfix_panel as panel
@@ -268,6 +281,18 @@ async def on_link(update, ctx):
             raise UserError("لینک دعوت پشتیبانی نمی‌شود؛ لینک یک پیام (مثل t.me/name/123) بفرست.")
         return await msg.reply_text("لینک یک پیام تلگرام بفرست. مثال: https://t.me/name/123")
     await downloads.enqueue(ctx.bot, tenant(ctx), update.effective_user.id, info)
+
+
+@handler
+async def on_media(update, ctx):
+    """عکس، ویدئو و فایل فقط وقتی پذیرفته می‌شود که تیکت یا پیام همگانی منتظرش باشد."""
+    import sarfix_broadcast as broadcast
+    import sarfix_support as support
+    ask = ctx.user_data.get("ask")
+    if not ask or not ask[0].startswith(("t_", "bc_")):
+        return await update.message.reply_text("لینک یک پیام تلگرام بفرست. برای ارسال فایل به پشتیبانی تیکت باز کن.")
+    ctx.user_data.pop("ask")
+    await (support if ask[0].startswith("t_") else broadcast).on_input(update, ctx, ask)
 
 
 @handler
@@ -490,7 +515,7 @@ async def refund_cmd(update, ctx):
         not_own_money(update.effective_user.id, purchase["user_id"])
     row = STORE.refund(int(ctx.args[0]), update.effective_user.id)
     await update.message.reply_text("✅ بازپرداخت شد.")
-    await notify(row["bot_id"], row["user_id"], f"خرید شما بازپرداخت شد: {money(row['price'])}")
+    await alert("wallet", row["bot_id"], row["user_id"], f"خرید شما بازپرداخت شد: {money(row['price'])}")
 
 
 @need("finance.view")
@@ -514,7 +539,8 @@ def decision(kind, approve):
         row = decide(int(ctx.args[0]), approve, update.effective_user.id)
         await update.message.reply_text("✅ ثبت شد.")
         word = "تأیید" if approve else "رد"
-        await notify(row["bot_id"], row["user_id"],
+        event = ("topup_ok" if approve else "topup_no") if kind == "topup" else "withdraw_done"
+        await alert(event, row["bot_id"], row["user_id"],
                      f"{'شارژ کیف پول' if kind == 'topup' else 'برداشت'} {money(row['amount'])} {word} شد.")
     return fn
 
@@ -639,7 +665,7 @@ async def broadcast_cmd(update, ctx):
     delay = re.match(r"\+(\d+)\s+", text)
     if delay:
         send_at, text = int(time.time()) + int(delay.group(1)) * 60, text[delay.end():]
-    bid, n = STORE.create_broadcast(target, text[:4000], send_at)
+    bid, n = STORE.create_broadcast(target, text[:4000], send_at, actor=update.effective_user.id)
     STORE.audit(update.effective_user.id, "broadcast", f"#{bid} {target} n={n}")
     await update.message.reply_text(f"پیام #{bid} برای {n} گیرنده در صف است.")
 
@@ -666,21 +692,8 @@ async def backup_loop():
 
 
 async def send_due(limit=20):
-    for row in STORE.due_deliveries(limit):
-        application = CHILDREN.get(row["bot_id"])
-        status = "failed"
-        if application and not STORE.is_blocked(row["bot_id"], row["user_id"]):
-            try:
-                await application.bot.send_message(row["user_id"], row["text"])
-                status = "sent"
-            except RetryAfter as e:
-                await asyncio.sleep(float(getattr(e.retry_after, "total_seconds", lambda: e.retry_after)()))
-                return
-            except TelegramError:
-                pass
-        STORE.mark_delivery(row, status)
-    for r in STORE.finished_broadcasts():
-        await notify(0, rs.OWNER_ID, f"پیام #{r['id']}: موفق {r['sent']}، ناموفق {r['failed']}")
+    import sarfix_broadcast as broadcast
+    await broadcast.send_due(limit)
 
 
 async def broadcast_loop():
@@ -699,6 +712,9 @@ def add_handlers(application, bot_id):
     import sarfix_finance as finance
     import sarfix_growth as growth
     import sarfix_panel as panel
+    import sarfix_support as support
+    import sarfix_broadcast as broadcast
+    import sarfix_notify as notices
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -708,9 +724,9 @@ def add_handlers(application, bot_id):
         "start": start, "help": help_cmd, "quota": quota_cmd, "plans": plans_cmd, "buy": buy_cmd,
         "wallet": finance.wallet_cmd, "topup": topup_cmd, "invite": growth.invite_cmd, "agency": growth.agency_cmd,
         "withdraw": withdraw_cmd, "history": downloads.history_cmd, "welcome": welcome_cmd, "price": price_cmd,
-        "botname": botname_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
+        "botname": botname_cmd, "support": support.support_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
     buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: finance.wallet_cmd, INVITE: growth.invite_cmd, AGENCY: growth.agency_cmd,
-               HISTORY: downloads.history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
+               HISTORY: downloads.history_cmd, HELP: help_cmd, SUPPORT: support.support_cmd, MANAGE: manage,
                ACCOUNT: users.account_cmd, PREFS: users.prefs_cmd}
     if bot_id == 0:
         commands.update({
@@ -728,13 +744,15 @@ def add_handlers(application, bot_id):
     for pattern, fn in ((r"^(buy|pay|code):", finance.on_purchase), (r"^w:", finance.on_wallet),
                         (r"^fin:", finance.on_finance),
                         (r"^g:", growth.on_user), (r"^gr:", growth.on_admin), (r"^p:", panel.on_panel),
-                        (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
+                        (r"^plans$", plans_cmd), (r"^tk:", support.on_user), (r"^ta:", support.on_staff),
+                        (r"^bc:", broadcast.on_broadcast), (r"^nt:", notices.on_notices), (r"^cancel:", on_cancel_button),
                         (r"^rep:", on_report), (r"^dl:", downloads.on_download), (r"^tog:", toggle_bot),
                         (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))
     for label, fn in buttons.items():
         application.add_handler(MessageHandler(filters.Text([label]) & priv, fn))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & priv, on_link))
+    application.add_handler(MessageHandler((filters.PHOTO | filters.VIDEO | filters.Document.ALL) & priv, on_media))
 
 
 def build(token, bot_id):
@@ -769,7 +787,9 @@ async def stop_child(bot_id):
 
 async def post_init(application):
     import sarfix_downloads as downloads
+    import sarfix_notify as notices
     STORE.recover(CFG.files_dir)
+    STORE.recover_deliveries()
     runner = web.AppRunner(app_core.make_web_app(), access_log=None)  # مسیر درخواست شامل توکن دانلود است
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", CFG.port).start()
@@ -779,7 +799,7 @@ async def post_init(application):
     application.bot_data["runner"] = runner
     await downloads.resume()
     application.bot_data["tasks"] = [asyncio.create_task(x()) for x in
-                                     (app_core.cleanup_loop, backup_loop, broadcast_loop)]
+                                     (app_core.cleanup_loop, backup_loop, broadcast_loop, notices.scan_loop)]
     log.info("web server on :%s | base url: %s | child bots: %s", CFG.port,
              CFG.base_url or "(PUBLIC_BASE_URL خالی است!)", len(CHILDREN) - 1)
 

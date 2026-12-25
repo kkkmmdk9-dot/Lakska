@@ -47,6 +47,19 @@ SPECS = {
 }
 
 
+# اعلان‌ها: کلید = (عنوان، پیش‌فرض). هر کدام یک تنظیم notif_<کلید> است.
+EVENTS = {
+    "purchase": ("خرید موفق (رسید)", "1"), "renewal": ("تمدید موفق (رسید)", "1"),
+    "sub_expiring": ("نزدیک شدن به پایان اشتراک", "1"), "sub_expired": ("پایان اشتراک", "1"),
+    "quota": ("اتمام حجم اشتراک", "1"), "topup_ok": ("تأیید پرداخت و افزایش کیف پول", "1"),
+    "topup_no": ("رد پرداخت", "1"), "wallet": ("اصلاح کیف پول و بازپرداخت", "1"),
+    "withdraw_new": ("ثبت درخواست برداشت (به مدیران)", "1"), "withdraw_done": ("نتیجه‌ی برداشت (به کاربر)", "1"),
+    "ticket_new": ("ثبت تیکت و پیام کاربر (به مدیران)", "1"), "ticket_reply": ("پاسخ تیکت (به کاربر)", "1"),
+    "download_done": ("اتمام دانلود (پیام جدا)", "0"), "download_error": ("خطای دانلود (پیام جدا)", "0"),
+}
+SPECS.update({f"notif_{k}": Spec(f"اعلان {title} (0/1)", default, 0, 1) for k, (title, default) in EVENTS.items()})
+
+
 def levels(text):
     try:
         return [int(x) for x in text.split(",") if x.strip()]
