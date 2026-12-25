@@ -11,6 +11,7 @@
 | `sarfix_bots.py` | ربات مادر و فرزند، دستورها، پیام همگانی، پشتیبان روزانه |
 | `sarfix_downloads.py` | صف دانلود، اجرا، دکمه‌های دانلود، پنل دانلود و Reader |
 | `sarfix_platform.py` | داده و قواعد کسب‌وکار (کاربر، پلن، دفترکل، سهمیه، مجوز) |
+| `sarfix_finance.py` | خرید با تأیید، کیف پول کاربر و پنل مالی |
 | `sarfix_users.py` | حساب کاربر، پنل کاربران، مدیران و گزارش عملیات |
 | `sarfix_roles.py` | تعریف نقش‌ها و مجوزها |
 | `sarfix_migrations.py` | ساختار دیتابیس، Migration، پشتیبان پیش از آن |
@@ -22,7 +23,7 @@
 
 ## دیتابیس و Migration
 
-- نسخه در `PRAGMA user_version`. نسخه ۱: جدول‌های پلتفرم. نسخه ۲: `settings_log` و Triggerهای Tenant. نسخه ۳: ستون‌های پروفایل در `users` و جدول `admins`. نسخه ۴: ستون‌های صف در `jobs` و جدول `reader_state`.
+- نسخه در `PRAGMA user_version`. نسخه ۱: جدول‌های پلتفرم. نسخه ۲: `settings_log` و Triggerهای Tenant. نسخه ۳: ستون‌های پروفایل در `users` و جدول `admins`. نسخه ۴: ستون‌های صف در `jobs` و جدول `reader_state`. نسخه ۵: ستون‌های مالی در `ledger`، `topups`، `withdrawals`، `purchases` و `plans`.
 - Migration فقط افزایشی است و هر نسخه در یک تراکنش اجرا می‌شود.
 - پیش از Migration، دیتابیسِ دارای داده در `sarfix.db.before-vN` کپی و با `integrity_check` بررسی می‌شود. اگر نشود، سرویس بالا نمی‌آید و دیتابیس دست‌نخورده می‌ماند.
 - Migration تازه: یک رشته SQL به انتهای `MIGRATIONS` اضافه کنید. نسخه‌های منتشرشده را ویرایش نکنید. جدول دارای `bot_id` را در همان Migration با Trigger محافظت کنید.

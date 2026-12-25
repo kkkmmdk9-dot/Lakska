@@ -106,7 +106,16 @@ CREATE TABLE reader_state (label TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEF
   last_ok INTEGER, last_error TEXT, error_at INTEGER);
 """
 
-MIGRATIONS = [V1, V2, V3, V4]
+# سیستم مالی: فقط ستون تازه. ردیف‌های قدیمی دفترکل NULL می‌مانند (دفترکل ویرایش‌پذیر نیست).
+V5 = "".join(f"ALTER TABLE {t} ADD COLUMN {c};\n" for t, c in (
+    ("ledger", "note TEXT"), ("ledger", "actor INTEGER"), ("ledger", "related_id INTEGER"),
+    ("topups", "decided_by INTEGER"), ("topups", "decided_at INTEGER"),
+    ("withdrawals", "decided_by INTEGER"), ("withdrawals", "decided_at INTEGER"),
+    ("purchases", "refunded_by INTEGER"), ("purchases", "refunded_at INTEGER"),
+    ("plans", "description TEXT"), ("plans", "sort INTEGER NOT NULL DEFAULT 0"),
+    ("plans", "deleted INTEGER NOT NULL DEFAULT 0")))
+
+MIGRATIONS = [V1, V2, V3, V4, V5]
 
 
 def _has_data(db):

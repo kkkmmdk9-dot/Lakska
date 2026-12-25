@@ -86,6 +86,8 @@ def handler(fn):
         ref = re.match(r"/start(?:@\w+)? ref(\d+)$", text or "")
         STORE.seen(tenant(ctx), uid, int(ref.group(1)) if ref else None)
         STORE.touch(tenant(ctx), uid, update.effective_user.first_name, update.effective_user.username)
+        if fn.__name__ != "on_link":  # هر دستور یا دکمه‌ای انتظارِ ورودی متنی قبلی را لغو می‌کند
+            ctx.user_data.pop("ask", None)
         try:
             return await fn(update, ctx)
         except UserError as e:
@@ -204,17 +206,6 @@ async def plans_cmd(update, ctx):
 
 
 @handler
-async def on_buy_button(update, ctx):
-    q = update.callback_query
-    _, plan_id, price = q.data.split(":")
-    bot_id, uid = tenant(ctx), update.effective_user.id
-    # کلید یکتا = همان پیام فهرست؛ دو بار زدن دکمه دو بار پول کم نمی‌کند
-    STORE.buy(bot_id, uid, int(plan_id), f"btn:{bot_id}:{uid}:{q.message.message_id}:{plan_id}", expected=int(price))
-    await q.answer()
-    await q.message.reply_text("✅ پلن فعال شد. /quota")
-
-
-@handler
 async def buy_cmd(update, ctx):
     bot_id, uid = tenant(ctx), update.effective_user.id
     plan = STORE.plan(ctx.args[0])
@@ -226,17 +217,6 @@ async def buy_cmd(update, ctx):
 
 
 @handler
-async def wallet_cmd(update, ctx):
-    bot_id, uid = tenant(ctx), update.effective_user.id
-    rows = STORE.q("SELECT * FROM ledger WHERE bot_id = ? AND user_id = ? AND account = 'wallet' "
-                   "ORDER BY id DESC LIMIT 8", bot_id, uid)
-    lines = [f"موجودی: {money(STORE.balance(bot_id, uid))}"] + [f"{r['amount']:+,}  {r['kind']}" for r in rows]
-    info = STORE.setting("payment_info")
-    lines.append(f"\nافزایش موجودی:\n{info}\nسپس: /topup مبلغ کدپیگیری" if info else "\nافزایش موجودی هنوز فعال نیست.")
-    await update.message.reply_text("\n".join(lines))
-
-
-@handler
 async def topup_cmd(update, ctx):
     if not STORE.setting("payment_info"):
         raise UserError("افزایش موجودی هنوز فعال نیست.")
@@ -244,8 +224,12 @@ async def topup_cmd(update, ctx):
     amount, note = int(ctx.args[0]), " ".join(ctx.args[1:])
     if not note:
         raise UserError("کد پیگیری واریز را هم بنویس: /topup مبلغ کدپیگیری")
+    await submit_topup(update, bot_id, uid, amount, note)
+
+
+async def submit_topup(update, bot_id, uid, amount, note):
     tid = STORE.request_topup(bot_id, uid, amount, note)
-    await update.message.reply_text(f"درخواست #{tid} ثبت شد؛ پس از تأیید واریز، موجودی اضافه می‌شود.")
+    await update.effective_message.reply_text(f"درخواست #{tid} ثبت شد؛ پس از تأیید واریز، موجودی اضافه می‌شود.")
     await notify_staff("finance.approve", f"شارژ #{tid}: {money(amount)} ربات {bot_id} کاربر {uid}\nپیگیری: {note}\n"
                                  f"/ok_topup {tid}  یا  /no_topup {tid}")
 
@@ -269,8 +253,12 @@ async def agency_cmd(update, ctx):
 async def withdraw_cmd(update, ctx):
     bot_id, uid = tenant(ctx), update.effective_user.id
     amount, destination = int(ctx.args[0]), ctx.args[1]
+    await submit_withdrawal(update, bot_id, uid, amount, destination)
+
+
+async def submit_withdrawal(update, bot_id, uid, amount, destination):
     wid = STORE.request_withdrawal(bot_id, uid, amount, destination)
-    await update.message.reply_text(f"درخواست برداشت #{wid} ثبت شد.")
+    await update.effective_message.reply_text(f"درخواست برداشت #{wid} ثبت شد.")
     await notify_staff("finance.approve", f"برداشت #{wid}: {money(amount)} ربات {bot_id} کاربر {uid} → {destination}\n"
                                  f"/ok_wd {wid} (پس از واریز)  یا  /no_wd {wid}")
 
@@ -280,6 +268,10 @@ async def on_link(update, ctx):
     import sarfix_downloads as downloads
     msg = update.message
     info = core.parse_link(msg.text)
+    ask = ctx.user_data.pop("ask", None)
+    if ask and not info:
+        import sarfix_finance as finance
+        return await finance.on_input(update, ctx, ask)
     if not info:
         if core.parse_invite(msg.text):
             raise UserError("لینک دعوت پشتیبانی نمی‌شود؛ لینک یک پیام (مثل t.me/name/123) بفرست.")
@@ -458,6 +450,8 @@ def admin_home(uid):
     if uid == rs.OWNER_ID:
         lines.append("/addadmin شناسه\nReaderها: دکمه‌ی «🧩 Readerها» · /readers /addreader /join")
     buttons = []
+    if can(uid, "finance.view") or can(uid, "plans.manage"):
+        buttons.append([Btn("💳 مالی", callback_data="fin:home")])
     if can(uid, "users.view"):
         buttons.append([Btn("👥 کاربران", callback_data="adm:users:all:0")])
     if can(uid, "downloads.manage"):
@@ -482,7 +476,7 @@ async def plans_admin(update, ctx):
         f"{p['code']} «{p['title']}» active={p['active']}\ngb={p['volume_bytes'] and p['volume_bytes'] / 1024**3} "
         f"days={p['days']} price={p['price']} max_downloads={p['max_downloads']} "
         f"max_file_mb={p['max_file_bytes'] and p['max_file_bytes'] // 1024**2} concurrency={p['concurrency']}"
-        for p in STORE.q("SELECT * FROM plans ORDER BY id")))
+        for p in STORE.q("SELECT * FROM plans WHERE deleted = 0 ORDER BY id")))
 
 
 @need("plans.manage")
@@ -510,6 +504,8 @@ async def discount_cmd(update, ctx):
     code, percent, uses = ctx.args[0], int(ctx.args[1]), int(ctx.args[2])
     if not 1 <= percent <= 100:
         raise UserError("درصد بین ۱ و ۱۰۰")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", code):
+        raise UserError("کد تخفیف: حروف لاتین، عدد، _ و - (حداکثر ۳۲)")
     STORE.db.execute("INSERT OR REPLACE INTO discounts (code, percent, max_uses) VALUES (?,?,?)", (code, percent, uses))
     STORE.audit(update.effective_user.id, "discount", f"{code} {percent}% x{uses}")
     await update.message.reply_text("✅")
@@ -725,6 +721,7 @@ async def broadcast_loop():
 def add_handlers(application, bot_id):
     import sarfix_users as users  # این دو ماژول از همین فایل ابزار می‌گیرند
     import sarfix_downloads as downloads
+    import sarfix_finance as finance
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -732,10 +729,10 @@ def add_handlers(application, bot_id):
 
     commands = {
         "start": start, "help": help_cmd, "quota": quota_cmd, "plans": plans_cmd, "buy": buy_cmd,
-        "wallet": wallet_cmd, "topup": topup_cmd, "invite": invite_cmd, "agency": agency_cmd,
+        "wallet": finance.wallet_cmd, "topup": topup_cmd, "invite": invite_cmd, "agency": agency_cmd,
         "withdraw": withdraw_cmd, "history": downloads.history_cmd, "welcome": welcome_cmd, "price": price_cmd,
         "botname": botname_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
-    buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: wallet_cmd, INVITE: invite_cmd, AGENCY: agency_cmd,
+    buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: finance.wallet_cmd, INVITE: invite_cmd, AGENCY: agency_cmd,
                HISTORY: downloads.history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
                ACCOUNT: users.account_cmd, PREFS: users.prefs_cmd}
     if bot_id == 0:
@@ -751,7 +748,8 @@ def add_handlers(application, bot_id):
         buttons[MYBOTS] = mybots
     for name, fn in commands.items():
         application.add_handler(CommandHandler(name, fn, filters=priv))
-    for pattern, fn in ((r"^buy:", on_buy_button), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
+    for pattern, fn in ((r"^(buy|pay|code):", finance.on_purchase), (r"^w:", finance.on_wallet),
+                        (r"^fin:", finance.on_finance), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
                         (r"^rep:", on_report), (r"^dl:", downloads.on_download), (r"^tog:", toggle_bot),
                         (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))

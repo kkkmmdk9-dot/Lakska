@@ -23,7 +23,7 @@ def fresh():
 
 
 def fund(s, bot_id, uid, amount):
-    s.decide_topup(s.request_topup(bot_id, uid, amount, "ref"), True, 1)
+    s.decide_topup(s.request_topup(bot_id, uid, amount, f"ref{time.time_ns()}"), True, 1)
 
 
 def plan(s, code="10g", price=1000, days=30, **fields):
@@ -248,7 +248,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v4"))
+        self.assertTrue(os.path.exists(path + ".before-v5"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -278,7 +278,8 @@ def v1_database():
     with mock.patch.object(migrations, "MIGRATIONS", [migrations.V1]):
         s = platform.Platform(path)
     s.seen(0, 5)
-    s.post(0, 5, "wallet", 700, "topup", "t", "t")
+    s.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
+                 "VALUES (0, 5, 'wallet', 700, 'topup', 't', 't', 1)")  # مثل کد نسخه‌ی ۱
     s.db.close()
     return path
 
@@ -295,11 +296,11 @@ class Migration(unittest.TestCase):
     def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
         path = v1_database()
         s = platform.Platform(path)
-        self.assertEqual((version(path), s.balance(0, 5)), (4, 700))
-        self.assertEqual(version(path + ".before-v4"), 1)
-        os.remove(path + ".before-v4")
+        self.assertEqual((version(path), s.balance(0, 5)), (5, 700))
+        self.assertEqual(version(path + ".before-v5"), 1)
+        os.remove(path + ".before-v5")
         platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
-        self.assertFalse(os.path.exists(path + ".before-v4"))
+        self.assertFalse(os.path.exists(path + ".before-v5"))
 
     def test_failed_backup_or_migration_changes_nothing(self):
         path = v1_database()
@@ -324,7 +325,7 @@ class Migration(unittest.TestCase):
         old.seen(0, 5)
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v4")), (4, 2))
+        self.assertEqual((version(path), version(path + ".before-v5")), (5, 2))
         self.assertEqual((s.user(0, 5)["notify"], s.permissions(5)), (1, set()))
         s.seen(0, 6)  # همان INSERT نسخه‌ی قبل، برای بازگشت
 
@@ -700,6 +701,8 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
             while queue:
                 data = queue.pop()
                 once = next((p for p in ("dl:retry:", "adm:dr:") if data.startswith(p)), None)
+                if data.startswith("fin:pdely"):  # حذف پلن بقیه‌ی دکمه‌های آن را کهنه می‌کند؛ در FinanceFlow آزموده می‌شود
+                    continue
                 if data in seen or (once and any(d.startswith(once) for d in seen)):  # هر تکرار، کار تازه می‌سازد
                     continue
                 seen.add(data)
@@ -758,6 +761,190 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
     def test_log_redaction(self):
         record = logging.LogRecord("x", 40, "f", 1, "bad token %s", (CHILD_TOKEN,), None)
         self.assertNotIn(CHILD_TOKEN, bots.Redact().format(record))
+
+
+class Finance(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+        self.pid = plan(self.s)
+        self.s.seen(0, 5)
+
+    def test_v4_money_survives_upgrade_and_old_inserts_still_work(self):
+        path = os.path.join(tempfile.mkdtemp(), "v4.db")
+        with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4]):
+            old = platform.Platform(path)
+        old.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
+                       "VALUES (0, 5, 'wallet', 700, 'topup', 't', 't', 1)")
+        old.db.close()
+        s = platform.Platform(path)
+        self.assertEqual((version(path), version(path + ".before-v5"), s.balance(0, 5)), (5, 4, 700))
+        s.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
+                     "VALUES (0, 5, 'wallet', 1, 'topup', 'u', 'u', 1)")  # INSERT نسخه‌ی قبل، برای بازگشت
+        s.add_plan("x", "x")
+
+    def test_tracking_code_cannot_be_reused_until_rejected(self):
+        first = self.s.request_topup(0, 5, 100, "TRK1")
+        with self.assertRaisesRegex(core.UserError, "پیگیری"):
+            self.s.request_topup(0, 6, 100, " TRK1 ")
+        with self.assertRaises(core.UserError):
+            self.s.cancel_topup(first, 0, 6)  # درخواست دیگری
+        self.s.cancel_topup(first, 0, 5)
+        with self.assertRaises(core.UserError):
+            self.s.decide_topup(first, True, 1)
+        self.s.request_topup(0, 5, 100, "TRK1")
+
+    def test_adjust_needs_reason_never_negative_and_once(self):
+        self.s.adjust(0, 5, 500, "هدیه", 1, "n1")
+        for amount, reason, key in ((-501, "r", "n2"), (100, " ", "n3"), (500, "هدیه", "n1"), (0, "r", "n4")):
+            with self.assertRaises(core.UserError):
+                self.s.adjust(0, 5, amount, reason, 1, key)
+        row = self.s.one("SELECT * FROM ledger")
+        self.assertEqual((self.s.balance(0, 5), row["note"], row["actor"]), (500, "هدیه", 1))
+
+    def test_refund_links_entries_and_returns_discount_use(self):
+        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 1)")
+        fund(self.s, 0, 5, 1000)
+        pid = self.s.buy(0, 5, self.pid, "k", code="OFF")
+        self.s.refund(pid, 9)
+        back = self.s.one("SELECT * FROM ledger WHERE kind = 'refund'")
+        paid = self.s.one("SELECT * FROM ledger WHERE kind = 'purchase'")
+        self.assertEqual((back["related_id"], back["actor"], self.s.balance(0, 5)), (paid["id"], 9, 1000))
+        self.assertEqual(self.s.one("SELECT uses FROM discounts")["uses"], 0)
+        self.assertEqual(self.s.sales_between(0, 2 ** 40), (1, 500, 1, 500))
+
+    def test_deleted_plan_is_hidden_but_history_stays(self):
+        fund(self.s, 0, 5, 1000)
+        self.s.buy(0, 5, self.pid, "k")
+        self.s.delete_plan("10g", 1)
+        self.assertEqual((self.s.sellable_plans(), len(self.s.active_subs(0, 5))), ([], 1))
+        for call in (lambda: self.s.set_plan("10g", "active", 1), lambda: self.s.add_plan("10g", "x"),
+                     lambda: self.s.delete_plan("free", 1)):
+            with self.assertRaises(core.UserError):
+                call()
+
+    def test_extend_and_cancel_subscription(self):
+        fund(self.s, 0, 5, 1000)
+        self.s.buy(0, 5, self.pid, "k")
+        sub = self.s.active_subs(0, 5)[0]
+        self.s.extend_sub(sub["id"], 7, 1)
+        self.assertEqual(self.s.active_subs(0, 5)[0]["expires_at"], sub["expires_at"] + 7 * 86400)
+        self.s.cancel_sub(sub["id"], 1)
+        self.assertEqual((self.s.active_subs(0, 5), self.s.balance(0, 5)), ([], 0))
+        with self.assertRaises(core.UserError):
+            self.s.extend_sub(sub["id"], 7, 1)
+
+
+class FinanceFlow(BotFlow):
+    async def test_topup_purchase_and_renew_by_buttons(self):
+        self.s.set_setting("payment_info", "6037")
+        pid = plan(self.s)
+        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 5)")
+        await self.say(self.mother, 5, "/start")
+        self.assertIn("موجودی", await self.say(self.mother, 5, bots.WALLET))
+        await self.press(self.mother, 5, "w:top")
+        self.assertIn("عدد", await self.say(self.mother, 5, "abc"))
+        self.assertIn("پیگیری", await self.say(self.mother, 5, "۲,۰۰۰"))
+        self.assertIn("ثبت شد", await self.say(self.mother, 5, "TRK9"))
+        screen, buttons = await self.press(self.mother, 1, "fin:tq:0")
+        self.assertIn("fin:t:1", buttons)
+        self.assertIn("fin:tc:1:1", (await self.press(self.mother, 1, "fin:t:1"))[1])
+        self.assertIn("fin:ty:1:1", (await self.press(self.mother, 1, "fin:tc:1:1"))[1])
+        self.assertEqual(self.s.balance(0, 5), 0)  # تا تأیید نهایی چیزی ثبت نمی‌شود
+        await self.press(self.mother, 1, "fin:ty:1:1")
+        self.assertEqual(self.s.balance(0, 5), 2000)
+
+        pay = (await self.press(self.mother, 5, f"buy:{pid}"))[1][0]
+        self.assertEqual(self.s.balance(0, 5), 2000)
+        await self.press(self.mother, 5, pay)
+        self.assertIn("قبلاً", (await self.press(self.mother, 5, pay))[0])
+        self.assertEqual(self.s.balance(0, 5), 1000)
+        await self.press(self.mother, 5, f"code:{pid}")
+        confirm = len(FakeTelegram.calls)
+        self.assertIn("500", await self.say(self.mother, 5, "OFF"))
+        pay = callbacks(FakeTelegram.calls[confirm][2])[0]
+        await self.press(self.mother, 5, pay)
+        self.assertEqual((self.s.balance(0, 5), len(self.s.active_subs(0, 5))), (500, 2))
+        self.assertIn(f"buy:{pid}", (await self.press(self.mother, 5, "w:subs"))[1])
+
+    async def test_menu_button_cancels_pending_input(self):
+        self.s.set_setting("payment_info", "6037")
+        await self.say(self.mother, 5, "/start")
+        await self.press(self.mother, 5, "w:top")
+        await self.say(self.mother, 5, bots.HELP)
+        self.assertNotIn("پیگیری", await self.say(self.mother, 5, "5000"))
+
+    async def test_withdraw_by_buttons(self):
+        await self.say(self.mother, 5, "/start")
+        self.s.post(0, 5, "earnings", 900, "referral1", "x", "x")
+        await self.press(self.mother, 5, "w:wd")
+        await self.say(self.mother, 5, "900")
+        await self.say(self.mother, 5, "6037-1")
+        await self.press(self.mother, 1, "fin:wy:1:0")
+        self.assertEqual(self.s.balance(0, 5, "earnings"), 900)
+
+    async def test_admin_adjust_plan_edit_refund_and_delete(self):
+        await self.say(self.mother, 5, "/start")
+        await self.press(self.mother, 1, "fin:adj:0:5")
+        screen = len(FakeTelegram.calls)
+        await self.say(self.mother, 1, "3000 هدیه")
+        yes = callbacks(FakeTelegram.calls[screen][2])[0]
+        self.assertEqual(self.s.balance(0, 5), 0)
+        await self.press(self.mother, 1, yes)
+        await self.press(self.mother, 1, yes)
+        self.assertEqual(self.s.balance(0, 5), 3000)
+
+        await self.press(self.mother, 1, "fin:pnew")
+        await self.say(self.mother, 1, "5g پنج گیگ")
+        pid = self.s.plan("5g")["id"]
+        for field, value in (("price", "1000"), ("days", "30"), ("gb", "5"), ("desc", "ویژه")):
+            await self.press(self.mother, 1, f"fin:pf:{pid}:{field}")
+            await self.say(self.mother, 1, value)
+        await self.press(self.mother, 1, f"fin:pact:{pid}:1")
+        self.assertIn("ویژه", (await self.press(self.mother, 5, f"buy:{pid}"))[0])
+        buy = self.s.buy(0, 5, pid, "k")
+        self.assertIn(f"fin:rfy:{buy}", (await self.press(self.mother, 1, f"fin:rf:{buy}"))[1])
+        await self.press(self.mother, 1, f"fin:rfy:{buy}")
+        self.assertEqual(self.s.balance(0, 5), 3000)
+        await self.press(self.mother, 1, f"fin:pdely:{pid}")
+        self.assertEqual(self.s.plan("5g")["deleted"], 1)
+
+    async def test_finance_permissions_tenants_and_all_buttons(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        child = bots.CHILDREN[1]
+        for uid in (5, 50, 60):
+            await self.say(self.mother, uid, "/start")
+        self.s.set_role(50, "readonly", 1)
+        self.s.set_role(60, "finance", 1)
+        plan(self.s)
+        self.s.set_setting("payment_info", "6037")
+        fund(self.s, 0, 5, 1000)
+        sold = self.s.buy(0, 5, self.s.plan("10g")["id"], "k")
+        topup = self.s.request_topup(0, 5, 10, "A1")
+        own = self.s.request_topup(0, 60, 10, "A2")
+        for data in (f"fin:ty:{topup}:1", f"fin:rfy:{sold}", "fin:adj:0:5", "fin:plans"):
+            self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0], data)
+        self.assertIn("مدیر دیگری", (await self.press(self.mother, 60, f"fin:ty:{own}:1"))[0])
+        for application, uid in ((self.mother, 5), (child, 60), (child, 1)):
+            self.assertEqual((await self.press(application, uid, f"fin:ty:{topup}:1"))[0], "")
+        for application, uid in ((self.mother, 6), (child, 5)):  # واریز کاربر یا ربات دیگر
+            await self.press(application, uid, f"w:cx:{topup}")
+        self.assertEqual(self.s.one("SELECT status FROM topups WHERE id = ?", topup)["status"], "pending")
+
+        # همه‌ی صفحه‌های قابل‌رسیدن؛ دکمه‌های تغییردهنده بالاتر جداگانه آزموده شده‌اند
+        changing = ("fin:ty:", "fin:wy:", "fin:rfy:", "fin:pdely:", "fin:pact:", "fin:scy:", "fin:sx:", "pay:",
+                    "w:cx:", "adm:")
+        for uid, start in ((1, ["fin:home", "fin:u:0:5"]), (5, ["w:home"])):
+            seen, queue = set(), list(start)
+            while queue:
+                data = queue.pop()
+                if data in seen or data.startswith(changing):
+                    continue
+                seen.add(data)
+                text, more = await self.press(self.mother, uid, data)
+                self.assertNotIn("❌", text, data)
+                self.assertTrue(text, data)
+                self.assertTrue(all(len(d.encode()) <= 64 for d in more), data)
+                queue += more
 
 
 class Engine(BotFlow):
@@ -967,9 +1154,10 @@ class Engine(BotFlow):
         self.assertEqual([os.path.exists(p) for p in (keep, orphan, busy + ".ext")], [True, False, True])
 
 
-# Engine فقط کمک‌متدهای BotFlow را می‌خواهد، نه اجرای دوباره‌ی تست‌هایش
+# Engine و FinanceFlow فقط کمک‌متدهای BotFlow را می‌خواهند، نه اجرای دوباره‌ی تست‌هایش
 for _name in [n for n in vars(BotFlow) if n.startswith("test_")]:
     setattr(Engine, _name, None)
+    setattr(FinanceFlow, _name, None)
 
 
 if __name__ == "__main__":
