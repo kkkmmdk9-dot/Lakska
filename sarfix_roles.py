@@ -11,6 +11,7 @@ PERMISSIONS = {
     "finance.approve": "تأیید پرداخت و برداشت",
     "finance.refund": "بازپرداخت",
     "plans.manage": "مدیریت پلن و تخفیف",
+    "agents.manage": "مدیریت نمایندگان",
     "bots.view": "مشاهده‌ی ربات‌ها",
     "bots.manage": "مسدودکردن ربات‌ها",
     "channels.manage": "مجوز کانال‌ها",

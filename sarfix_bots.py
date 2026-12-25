@@ -235,21 +235,6 @@ async def submit_topup(update, bot_id, uid, amount, note):
 
 
 @handler
-async def invite_cmd(update, ctx):
-    me = await ctx.bot.get_me()
-    await update.message.reply_text(f"لینک دعوت تو:\nhttps://t.me/{me.username}?start=ref{update.effective_user.id}")
-
-
-@handler
-async def agency_cmd(update, ctx):
-    bot_id, uid = tenant(ctx), update.effective_user.id
-    subs = STORE.one("SELECT COUNT(*) c FROM users WHERE bot_id = ? AND referrer_id = ?", bot_id, uid)["c"]
-    await update.message.reply_text(
-        f"زیرمجموعه‌ی مستقیم: {subs}\nدرآمد قابل برداشت: {money(STORE.balance(bot_id, uid, 'earnings'))}\n"
-        "درخواست برداشت: /withdraw مبلغ شماره‌کارت")
-
-
-@handler
 async def withdraw_cmd(update, ctx):
     bot_id, uid = tenant(ctx), update.effective_user.id
     amount, destination = int(ctx.args[0]), ctx.args[1]
@@ -270,6 +255,9 @@ async def on_link(update, ctx):
     info = core.parse_link(msg.text)
     ask = ctx.user_data.pop("ask", None)
     if ask and not info:
+        if ask[0].startswith("g_"):
+            import sarfix_growth as growth
+            return await growth.on_input(update, ctx, ask)
         import sarfix_finance as finance
         return await finance.on_input(update, ctx, ask)
     if not info:
@@ -452,6 +440,8 @@ def admin_home(uid):
     buttons = []
     if can(uid, "finance.view") or can(uid, "plans.manage"):
         buttons.append([Btn("💳 مالی", callback_data="fin:home")])
+    if any(can(uid, p) for p in ("plans.manage", "agents.manage", "settings.manage", "finance.approve")):
+        buttons.append([Btn("🌱 رشد (کد، دعوت، نماینده)", callback_data="gr:home")])
     if can(uid, "users.view"):
         buttons.append([Btn("👥 کاربران", callback_data="adm:users:all:0")])
     if can(uid, "downloads.manage"):
@@ -504,10 +494,12 @@ async def discount_cmd(update, ctx):
     code, percent, uses = ctx.args[0], int(ctx.args[1]), int(ctx.args[2])
     if not 1 <= percent <= 100:
         raise UserError("درصد بین ۱ و ۱۰۰")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", code):
-        raise UserError("کد تخفیف: حروف لاتین، عدد، _ و - (حداکثر ۳۲)")
-    STORE.db.execute("INSERT OR REPLACE INTO discounts (code, percent, max_uses) VALUES (?,?,?)", (code, percent, uses))
-    STORE.audit(update.effective_user.id, "discount", f"{code} {percent}% x{uses}")
+    existing = STORE.code(code)
+    if existing and existing["kind"] == "percent":  # مثل قبل: همان دستور کد را به‌روز می‌کند
+        STORE.set_code(code, "value", percent, update.effective_user.id)
+        STORE.set_code(code, "max_uses", uses, update.effective_user.id)
+    else:
+        STORE.create_code(code, "percent", percent, uses, update.effective_user.id, per_user=None)
     await update.message.reply_text("✅")
 
 
@@ -722,6 +714,7 @@ def add_handlers(application, bot_id):
     import sarfix_users as users  # این دو ماژول از همین فایل ابزار می‌گیرند
     import sarfix_downloads as downloads
     import sarfix_finance as finance
+    import sarfix_growth as growth
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -729,10 +722,10 @@ def add_handlers(application, bot_id):
 
     commands = {
         "start": start, "help": help_cmd, "quota": quota_cmd, "plans": plans_cmd, "buy": buy_cmd,
-        "wallet": finance.wallet_cmd, "topup": topup_cmd, "invite": invite_cmd, "agency": agency_cmd,
+        "wallet": finance.wallet_cmd, "topup": topup_cmd, "invite": growth.invite_cmd, "agency": growth.agency_cmd,
         "withdraw": withdraw_cmd, "history": downloads.history_cmd, "welcome": welcome_cmd, "price": price_cmd,
         "botname": botname_cmd, "account": users.account_cmd, "prefs": users.prefs_cmd}
-    buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: finance.wallet_cmd, INVITE: invite_cmd, AGENCY: agency_cmd,
+    buttons = {DOWNLOAD: download_hint, SUB: quota_cmd, WALLET: finance.wallet_cmd, INVITE: growth.invite_cmd, AGENCY: growth.agency_cmd,
                HISTORY: downloads.history_cmd, HELP: help_cmd, SUPPORT: support, MANAGE: manage,
                ACCOUNT: users.account_cmd, PREFS: users.prefs_cmd}
     if bot_id == 0:
@@ -749,7 +742,8 @@ def add_handlers(application, bot_id):
     for name, fn in commands.items():
         application.add_handler(CommandHandler(name, fn, filters=priv))
     for pattern, fn in ((r"^(buy|pay|code):", finance.on_purchase), (r"^w:", finance.on_wallet),
-                        (r"^fin:", finance.on_finance), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
+                        (r"^fin:", finance.on_finance),
+                        (r"^g:", growth.on_user), (r"^gr:", growth.on_admin), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
                         (r"^rep:", on_report), (r"^dl:", downloads.on_download), (r"^tog:", toggle_bot),
                         (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))

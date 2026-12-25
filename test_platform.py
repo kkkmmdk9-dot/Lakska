@@ -99,7 +99,7 @@ class Money(unittest.TestCase):
             self.s.set_setting("ref_levels", "60,50")
 
     def test_discount_uses_and_markup_floor(self):
-        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 1)")
+        self.s.create_code("OFF", "percent", 50, 1, 1)
         fund(self.s, 0, 5, 5000)
         self.s.buy(0, 5, self.pid, "d1", code="OFF")
         self.assertEqual(self.s.balance(0, 5), 4500)
@@ -248,7 +248,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v5"))
+        self.assertTrue(os.path.exists(path + ".before-v6"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -296,11 +296,11 @@ class Migration(unittest.TestCase):
     def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
         path = v1_database()
         s = platform.Platform(path)
-        self.assertEqual((version(path), s.balance(0, 5)), (5, 700))
-        self.assertEqual(version(path + ".before-v5"), 1)
-        os.remove(path + ".before-v5")
+        self.assertEqual((version(path), s.balance(0, 5)), (6, 700))
+        self.assertEqual(version(path + ".before-v6"), 1)
+        os.remove(path + ".before-v6")
         platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
-        self.assertFalse(os.path.exists(path + ".before-v5"))
+        self.assertFalse(os.path.exists(path + ".before-v6"))
 
     def test_failed_backup_or_migration_changes_nothing(self):
         path = v1_database()
@@ -325,7 +325,7 @@ class Migration(unittest.TestCase):
         old.seen(0, 5)
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v5")), (5, 2))
+        self.assertEqual((version(path), version(path + ".before-v6")), (6, 2))
         self.assertEqual((s.user(0, 5)["notify"], s.permissions(5)), (1, set()))
         s.seen(0, 6)  # همان INSERT نسخه‌ی قبل، برای بازگشت
 
@@ -777,7 +777,7 @@ class Finance(unittest.TestCase):
                        "VALUES (0, 5, 'wallet', 700, 'topup', 't', 't', 1)")
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v5"), s.balance(0, 5)), (5, 4, 700))
+        self.assertEqual((version(path), version(path + ".before-v6"), s.balance(0, 5)), (6, 4, 700))
         s.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
                      "VALUES (0, 5, 'wallet', 1, 'topup', 'u', 'u', 1)")  # INSERT نسخه‌ی قبل، برای بازگشت
         s.add_plan("x", "x")
@@ -802,14 +802,14 @@ class Finance(unittest.TestCase):
         self.assertEqual((self.s.balance(0, 5), row["note"], row["actor"]), (500, "هدیه", 1))
 
     def test_refund_links_entries_and_returns_discount_use(self):
-        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 1)")
+        self.s.create_code("OFF", "percent", 50, 1, 1)
         fund(self.s, 0, 5, 1000)
         pid = self.s.buy(0, 5, self.pid, "k", code="OFF")
         self.s.refund(pid, 9)
         back = self.s.one("SELECT * FROM ledger WHERE kind = 'refund'")
         paid = self.s.one("SELECT * FROM ledger WHERE kind = 'purchase'")
         self.assertEqual((back["related_id"], back["actor"], self.s.balance(0, 5)), (paid["id"], 9, 1000))
-        self.assertEqual(self.s.one("SELECT uses FROM discounts")["uses"], 0)
+        self.assertEqual(self.s.code_used("OFF"), 0)
         self.assertEqual(self.s.sales_between(0, 2 ** 40), (1, 500, 1, 500))
 
     def test_deleted_plan_is_hidden_but_history_stays(self):
@@ -838,7 +838,7 @@ class FinanceFlow(BotFlow):
     async def test_topup_purchase_and_renew_by_buttons(self):
         self.s.set_setting("payment_info", "6037")
         pid = plan(self.s)
-        self.s.db.execute("INSERT INTO discounts (code, percent, max_uses) VALUES ('OFF', 50, 5)")
+        self.s.create_code("OFF", "percent", 50, 5, 1)
         await self.say(self.mother, 5, "/start")
         self.assertIn("موجودی", await self.say(self.mother, 5, bots.WALLET))
         await self.press(self.mother, 5, "w:top")
@@ -945,6 +945,199 @@ class FinanceFlow(BotFlow):
                 self.assertTrue(text, data)
                 self.assertTrue(all(len(d.encode()) <= 64 for d in more), data)
                 queue += more
+
+
+class Growth(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+        self.pid = plan(self.s)
+        for uid, ref in ((1, None), (2, 1), (3, None)):
+            self.s.seen(0, uid, ref)
+
+    def buy(self, uid, key, **kw):
+        fund(self.s, 0, uid, 1000)
+        return self.s.buy(0, uid, self.pid, key, **kw)
+
+    def earned(self):
+        return self.s.balance(0, 1, "earnings")
+
+    def test_old_discount_codes_survive_upgrade(self):
+        path = os.path.join(tempfile.mkdtemp(), "v5.db")
+        with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:5]):
+            old = platform.Platform(path)
+        old.db.execute("INSERT INTO discounts VALUES ('OLD', 25, 3, 2)")
+        old.db.close()
+        s = platform.Platform(path)
+        self.assertEqual((version(path), version(path + ".before-v6")), (6, 5))
+        self.assertEqual(s.quote(0, {"id": 0, "code": "x", "price": 100}, "OLD"), 75)
+        self.assertEqual(s.one("SELECT uses FROM discounts")["uses"], 2)
+
+    def test_code_limits(self):
+        s, p = self.s, self.s.plan("10g")
+        s.create_code("A", "amount", 400, 2, 1)
+        now = int(time.time())
+        for field, value, undo in (("starts_at", now + 99, None), ("ends_at", now - 1, None), ("bots", "7", None),
+                                   ("plans", "20g", None), ("min_amount", 5000, None), ("active", 0, 1)):
+            s.set_code("A", field, value, 1)
+            with self.assertRaises(core.UserError, msg=field):
+                s.quote(0, p, "A", 3)
+            s.set_code("A", field, undo, 1)
+        self.buy(3, "k1", code="A")
+        self.assertEqual(s.balance(0, 3), 400)
+        with self.assertRaisesRegex(core.UserError, "سقف"):
+            self.buy(3, "k2", code="A")
+        s.delete_code("A", 1)
+        with self.assertRaises(core.UserError):
+            s.create_code("A", "amount", 1, 1, 1)
+
+    def test_gift_codes_redeem_once(self):
+        s = self.s
+        for code, kind, value in (("C", "credit", 700), ("V", "volume", 5), ("D", "days", 3)):
+            s.create_code(code, kind, value, 9, 1)
+        with self.assertRaisesRegex(core.UserError, "اشتراک فعال"):
+            s.redeem(0, 3, "V")
+        self.assertEqual(s.code_used("V"), 0)
+        s.redeem(0, 3, "C")
+        with self.assertRaises(core.UserError):
+            s.redeem(0, 3, "C")
+        self.assertEqual(s.balance(0, 3), 700)
+        with self.assertRaises(core.UserError):
+            s.quote(0, s.plan("10g"), "C", 3)
+        self.buy(3, "k")
+        before = s.active_subs(0, 3)[0]
+        s.redeem(0, 3, "V")
+        s.redeem(0, 3, "D")
+        after = s.active_subs(0, 3)[0]
+        self.assertEqual((after["volume_bytes"] - before["volume_bytes"], after["expires_at"] - before["expires_at"]),
+                         (5 * 1024 ** 3, 3 * 86400))
+
+    def test_commission_rules(self):
+        s = self.s
+        s.set_setting("ref_levels", "10")
+        s.set_setting("referral_enabled", "0")
+        self.buy(2, "a")
+        self.assertEqual(self.earned(), 0)
+        s.set_setting("referral_enabled", "1")
+        s.set_setting("ref_first_only", "1")
+        self.buy(2, "b")
+        self.assertEqual(self.earned(), 0)
+        s.set_setting("ref_first_only", "0")
+        for key, setting, value in (("c", "ref_min_purchase", "2000"), ("d", "ref_plans", "20g")):
+            s.set_setting(setting, value)
+            self.buy(2, key)
+            s.set_setting(setting, "")
+        self.assertEqual(self.earned(), 0)
+        s.set_setting("ref_fixed", "50")
+        s.set_setting("ref_max", "120")
+        self.buy(2, "e")
+        self.assertEqual(self.earned(), 120)
+
+    def test_hold_blocks_withdrawal_and_refund_clears_it(self):
+        s = self.s
+        s.set_setting("ref_levels", "10")
+        s.set_setting("ref_hold_days", "3")
+        pid = self.buy(2, "a")
+        self.assertEqual((self.earned(), s.held(0, 1), s.withdrawable(0, 1)), (100, 100, 0))
+        with self.assertRaises(core.UserError):
+            s.request_withdrawal(0, 1, 100, "card")
+        self.assertEqual(s.withdrawable(0, 1, now=time.time() + 4 * 86400), 100)
+        self.assertEqual(s.referral_stats(0, 1)["commission"], 100)
+        s.refund(pid, 9)
+        self.assertEqual((s.held(0, 1), s.referral_stats(0, 1)["commission"]), (0, 0))
+
+    def test_agent_percent_and_suspension(self):
+        s = self.s
+        s.request_agency(0, 1, "m")
+        with self.assertRaises(core.UserError):
+            s.request_agency(0, 1)
+        s.set_agent_percent(0, 1, 30, 9)
+        self.buy(2, "a")
+        self.assertEqual(self.earned(), 0)  # هنوز تأیید نشده
+        s.set_agent(0, 1, "approved", 9)
+        self.buy(2, "b")
+        self.assertEqual(self.earned(), 300)
+        s.create_code("AG", "percent", 10, 5, 9, agent=(0, 1))
+        s.set_agent(0, 1, "suspended", 9)
+        self.assertEqual(s.code("AG")["active"], 0)
+        self.buy(2, "c")
+        self.assertEqual(self.earned(), 300)
+        with self.assertRaises(core.UserError):
+            s.set_agent(0, 1, "rejected", 9)
+
+    def test_campaign_window_and_report(self):
+        s = self.s
+        cid = s.add_campaign("y", 7, 1)
+        s.create_code("Y", "percent", 50, 9, 1)
+        s.set_code("Y", "campaign_id", cid, 1)
+        pid = self.buy(3, "a", code="Y")
+        r = s.campaign_report(cid)
+        self.assertEqual((r["purchases"], r["sales"], r["discount"]), (1, 500, 500))
+        s.set_campaign(cid, False, 1)
+        with self.assertRaises(core.UserError):
+            s.quote(0, s.plan("10g"), "Y", 2)
+        s.refund(pid, 1)
+        self.assertEqual(s.campaign_report(cid)["uses"], 0)
+
+
+class GrowthFlow(BotFlow):
+    async def put(self, uid, button, text):
+        await self.press(self.mother, uid, button)
+        return await self.say(self.mother, uid, text)
+
+    async def test_agency_codes_campaign_by_buttons(self):
+        await self.say(self.mother, 5, "/start")
+        await self.say(self.mother, 6, "/start ref5")
+        self.assertIn("start=ref5", await self.say(self.mother, 5, bots.INVITE))
+        await self.put(5, "g:apply", "کانال دارم")
+        self.assertIn("gr:as:0:5:approved", (await self.press(self.mother, 1, "gr:a:0:5"))[1])
+        await self.press(self.mother, 1, "gr:as:0:5:approved")
+        self.assertEqual(self.s.agent(0, 5)["status"], "pending")
+        await self.press(self.mother, 1, "gr:asy:0:5:approved")
+        await self.put(1, "gr:ap:0:5", "25")
+        await self.put(1, "gr:ac:0:5", "ALI 10 50")
+        self.assertIn("ALI", (await self.press(self.mother, 5, "g:codes"))[0])
+        await self.put(1, "gr:cmnew", "یلدا | 7 | 0")
+        await self.put(1, "gr:new:credit", "GIFT 900 5")
+        await self.put(1, "gr:cf:GIFT:camp", "1")
+        await self.put(1, "gr:cf:GIFT:end", "3")
+        await self.put(5, "g:gift", "GIFT")
+        self.assertEqual(self.s.balance(0, 5), 900)
+        await self.put(1, "gr:sv:ref_hold_days", "5")
+        self.assertEqual(self.s.setting("ref_hold_days"), "5")
+
+        # همه‌ی صفحه‌های قابل‌رسیدن باید پاسخ بدهند
+        changing = ("gr:asy:", "gr:cact:", "gr:cdely:", "gr:cmact:", "fin:", "adm:", "pay:", "w:cx:")
+        for uid, start in ((1, ["gr:home"]), (5, ["g:agency", "g:invite"])):
+            seen, queue = set(), list(start)
+            while queue:
+                data = queue.pop()
+                if data in seen or data.startswith(changing):
+                    continue
+                seen.add(data)
+                text, more = await self.press(self.mother, uid, data)
+                self.assertNotIn("❌", text, data)
+                self.assertTrue(text, data)
+                self.assertTrue(all(len(d.encode()) <= 64 for d in more), data)
+                queue += more
+        await self.press(self.mother, 1, "gr:cact:ALI:0")
+        await self.press(self.mother, 1, "gr:cmact:1:0")
+        await self.press(self.mother, 1, "gr:cdely:ALI")
+        self.assertIsNone(self.s.code("ALI"))
+
+    async def test_growth_permissions_and_tenants(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        child = bots.CHILDREN[1]
+        for uid in (5, 50):
+            await self.say(self.mother, uid, "/start")
+        self.s.set_role(50, "admin", 1)  # پلن دارد، مالی و نمایندگی ندارد
+        self.s.request_agency(0, 5)
+        for data in ("gr:new:credit", "gr:asy:0:5:approved", "gr:set", "gr:ags:pending:0"):
+            self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0], data)
+        for application, uid in ((self.mother, 5), (child, 50), (child, 1)):
+            self.assertEqual((await self.press(application, uid, "gr:asy:0:5:approved"))[0], "")
+        self.assertEqual(self.s.agent(0, 5)["status"], "pending")
+        self.s.set_agent(0, 5, "approved", 1)
+        self.assertNotIn("پنل", (await self.press(child, 5, "g:agency"))[0])
 
 
 class Engine(BotFlow):
@@ -1158,6 +1351,7 @@ class Engine(BotFlow):
 for _name in [n for n in vars(BotFlow) if n.startswith("test_")]:
     setattr(Engine, _name, None)
     setattr(FinanceFlow, _name, None)
+    setattr(GrowthFlow, _name, None)
 
 
 if __name__ == "__main__":
