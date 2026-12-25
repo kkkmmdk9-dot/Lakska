@@ -349,6 +349,7 @@ def sub_view(sid, confirm=False):
             buttons = [[Btn("بله، لغو شود", callback_data=f"fin:scy:{sid}")]]
         else:
             buttons = [[Btn("+۷ روز", callback_data=f"fin:sx:{sid}:7"), Btn("+۳۰ روز", callback_data=f"fin:sx:{sid}:30")],
+                       [Btn("➕➖ حجم", callback_data=f"p:q:{sid}"), Btn("🔄 تغییر پلن", callback_data=f"p:cpl:{sid}")],
                        [Btn("لغو اشتراک", callback_data=f"fin:sc:{sid}")]]
     return text, buttons + [back(f"fin:s:{sid}" if confirm else f"fin:u:{s['bot_id']}:{s['user_id']}")]
 

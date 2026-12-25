@@ -111,10 +111,21 @@ class Platform(core.Store):
         self.audit(actor, "note", f"{bot_id}:{user_id}")
 
     def list_users(self, kind="all", page=0, size=8, now=None):
-        """خروجی: (ردیف‌های صفحه، تعداد کل). kind: all | new (۷ روز) | subs | blocked"""
+        """خروجی: (ردیف‌های صفحه، تعداد کل). kind: all | active | new (۷ روز) | subs | nosubs | expired | blocked | heavy | pending"""
         now = int(now or time.time())
+        mine = "s.bot_id = u.bot_id AND s.user_id = u.user_id"
+        live = f"EXISTS (SELECT 1 FROM subscriptions s WHERE {mine} AND s.status = 'active' AND s.expires_at > ?)"
+        used = "(SELECT COALESCE(SUM(s.bytes),0) FROM jobs s WHERE s.bot_id = u.bot_id AND s.user_id = u.user_id)"
+        order = f"{used} DESC, u.user_id" if kind == "heavy" else "u.created_at DESC, u.user_id DESC"
         where, args = {
             "all": ("1", ()),
+            "active": ("u.last_seen > ?", (now - 7 * DAY,)),
+            "nosubs": (f"NOT {live}", (now,)),
+            "expired": (f"NOT {live} AND EXISTS (SELECT 1 FROM subscriptions s WHERE {mine} AND s.expires_at <= ?)",
+                        (now, now)),
+            "heavy": (f"{used} > 0", ()),
+            "pending": (" OR ".join(f"EXISTS (SELECT 1 FROM {t} s WHERE {mine} AND s.status = 'pending')"
+                                    for t in ("topups", "withdrawals")), ()),
             "new": ("u.created_at > ?", (now - 7 * DAY,)),
             "subs": ("EXISTS (SELECT 1 FROM subscriptions s WHERE s.bot_id = u.bot_id AND s.user_id = u.user_id "
                      "AND s.status = 'active' AND s.expires_at > ?)", (now,)),
@@ -122,8 +133,7 @@ class Platform(core.Store):
                         ()),
         }[kind]
         total = self.one(f"SELECT COUNT(*) c FROM users u WHERE {where}", *args)["c"]
-        return self.q(f"SELECT * FROM users u WHERE {where} ORDER BY u.created_at DESC, u.user_id DESC "
-                      "LIMIT ? OFFSET ?", *args, size, page * size), total
+        return self.q(f"SELECT * FROM users u WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?", *args, size, page * size), total
 
     def find_users(self, text):
         text = text.strip().lstrip("@")
@@ -665,6 +675,46 @@ class Platform(core.Store):
                                (sub_id,)).rowcount:
             raise core.UserError("اشتراک فعالی با این شماره نیست.")
         self.audit(actor, "sub_cancel", sub_id)
+
+    def add_quota(self, sub_id, gigabytes, actor):
+        """حجم اشتراک فعال را کم یا زیاد می‌کند؛ هرگز کمتر از مصرف‌شده و رزرو نمی‌شود."""
+        if not 0 < abs(gigabytes) <= 10000:
+            raise core.UserError("عددی غیرصفر تا ۱۰۰۰۰ بفرست.")
+        if not self.db.execute(
+                "UPDATE subscriptions SET volume_bytes = MAX(used_bytes + reserved_bytes, volume_bytes + ?) "
+                "WHERE id = ? AND status = 'active'", (gigabytes * 1024 ** 3, sub_id)).rowcount:
+            raise core.UserError("اشتراک فعالی با این شماره نیست.")
+        self.audit(actor, "sub_quota", f"{sub_id} {gigabytes:+}GB")
+
+    def change_plan(self, sub_id, plan_id, actor):
+        """محدودیت‌های پلن تازه؛ مصرف و تاریخ پایان می‌ماند و پولی جابه‌جا نمی‌شود."""
+        with self.tx():
+            plan = self.plan(plan_id)
+            if not plan or plan["id"] not in [p["id"] for p in self.sellable_plans()]:
+                raise core.UserError("این پلن فروخته نمی‌شود.")
+            if not self.db.execute(
+                    "UPDATE subscriptions SET plan_id = ?, volume_bytes = ?, max_downloads = ?, max_file_bytes = ?, "
+                    "concurrency = ? WHERE id = ? AND status = 'active'",
+                    (plan["id"], plan["volume_bytes"], plan["max_downloads"], plan["max_file_bytes"],
+                     plan["concurrency"], sub_id)).rowcount:
+                raise core.UserError("اشتراک فعالی با این شماره نیست.")
+            self.audit(actor, "sub_plan", f"{sub_id} -> {plan['code']}")
+
+    # ---------- هزینه‌ها ----------
+    def add_expense(self, title, amount, actor):
+        title = title.strip()[:200]
+        if not title or not 0 < amount <= MAX_AMOUNT:
+            raise core.UserError("مبلغ مثبت و عنوان لازم است.")
+        eid = self.db.execute("INSERT INTO expenses (title, amount, actor, created_at) VALUES (?,?,?,?)",
+                              (title, amount, actor, int(time.time()))).lastrowid
+        self.audit(actor, "expense", f"{eid} {amount}")
+        return eid
+
+    def delete_expense(self, expense_id, actor):
+        if not self.db.execute("UPDATE expenses SET deleted = 1 WHERE id = ? AND deleted = 0",
+                               (expense_id,)).rowcount:
+            raise core.UserError("هزینه پیدا نشد.")
+        self.audit(actor, "expense_deleted", expense_id)
 
     def sales_between(self, start, end):
         """(تعداد و مبلغ فروش، تعداد و مبلغ بازپرداخت) بر اساس زمان همان رویداد."""

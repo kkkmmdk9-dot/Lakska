@@ -139,7 +139,13 @@ CREATE TABLE agents (bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, status T
     f"CREATE TRIGGER {t}_tenant_update BEFORE UPDATE OF bot_id ON {t} WHEN NEW.bot_id != OLD.bot_id "
     "BEGIN SELECT RAISE(ABORT, 'tenant is immutable'); END;\n" for t in ("code_uses", "agents"))
 
-MIGRATIONS = [V1, V2, V3, V4, V5, V6]
+# پنل مدیریت: فقط جدول هزینه‌ها
+V7 = """
+CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, amount INTEGER NOT NULL,
+  actor INTEGER NOT NULL, created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+"""
+
+MIGRATIONS = [V1, V2, V3, V4, V5, V6, V7]
 
 
 def _has_data(db):

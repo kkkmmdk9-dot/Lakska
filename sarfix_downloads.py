@@ -353,7 +353,7 @@ def admin_list(kind, page):
                 for k, (title, _) in FILTERS.items()]]
     buttons += [[Btn(job_line(j)[:60], callback_data=f"adm:dj:{j['id']}")] for j in rows]
     buttons += pager(f"adm:dl:{kind}", page, total)
-    buttons += [[Btn("💾 صف و فضا", callback_data="adm:disk")], BACK]
+    buttons += [[Btn("💾 صف و فضا", callback_data="adm:disk"), Btn("🔎 جستجوی Job", callback_data="p:job")], BACK]
     return f"📥 دانلودها ({FILTERS[kind][0]}): {total}", buttons
 
 
