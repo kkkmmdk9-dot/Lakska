@@ -154,6 +154,8 @@ async def execute(job_id):
         text = error_text(e)
         store.finish_job(job_id, "failed", error=text)
         await say(job_id, f"❌ {text}", Markup([[Btn("🔁 تلاش دوباره", callback_data=f"dl:retry:{job_id}")]]))
+        job = store.job(job_id)
+        await b.alert("download_error", job["bot_id"], job["user_id"], f"⛔ دانلود #{job_id} ناموفق ماند.")
 
 
 async def attempt(job):
@@ -186,6 +188,8 @@ async def finish_ok(job_id, row, url):
     await say(job_id, ready_text(row, url), Markup([
         [Btn("📂 جزئیات", callback_data=f"dl:j:{job_id}"),
          Btn("🚩 گزارش محتوا", callback_data=f"rep:{row['id']}")]]))
+    job = b.STORE.job(job_id)
+    await b.alert("download_done", job["bot_id"], job["user_id"], f"✅ دانلود #{job_id} آماده شد.")
 
 
 async def cancel(job_id):

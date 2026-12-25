@@ -11,6 +11,10 @@ import sarfix_settings as conf
 
 ALL_BOTS = -1
 DAY = 86400
+MAX_OPEN_TICKETS = 5
+TICKET_CATEGORIES = {"download": "مشکل دانلود", "payment": "مشکل پرداخت", "sub": "مشکل اشتراک",
+                     "wallet": "مشکل کیف پول", "account": "مشکل حساب", "idea": "پیشنهاد", "bug": "گزارش خطا",
+                     "other": "سایر"}
 
 PLAN_FIELDS = {"title", "volume_bytes", "days", "price", "max_downloads", "max_file_bytes", "concurrency", "active",
                "description", "sort"}
@@ -129,6 +133,8 @@ class Platform(core.Store):
             "new": ("u.created_at > ?", (now - 7 * DAY,)),
             "subs": ("EXISTS (SELECT 1 FROM subscriptions s WHERE s.bot_id = u.bot_id AND s.user_id = u.user_id "
                      "AND s.status = 'active' AND s.expires_at > ?)", (now,)),
+            "tickets": ("EXISTS (SELECT 1 FROM tickets s WHERE s.bot_id = u.bot_id AND s.user_id = u.user_id "
+                        "AND s.status != 'closed')", ()),
             "blocked": ("EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = u.user_id AND b.bot_id IN (u.bot_id, -1))",
                         ()),
         }[kind]
@@ -859,52 +865,166 @@ class Platform(core.Store):
         self.db.execute("UPDATE jobs SET phase = 'queued', free = CASE WHEN link_id IS NULL THEN 0 ELSE free END "
                         "WHERE status = 'running'")
 
-    # ---------- پیام همگانی ----------
-    def create_broadcast(self, target, text, send_at=None):
-        """target: all | bot:ID | owners | agents | subscribers | plan:CODE"""
-        kind, _, arg = target.partition(":")
-        active = "FROM subscriptions s JOIN plans p ON p.id = s.plan_id WHERE s.status = 'active' AND s.expires_at > ?"
-        now = int(time.time())
-        if kind == "all":
-            sql, args = "SELECT bot_id, user_id FROM users", ()
-        elif kind == "bot" and arg.isdigit():
-            sql, args = "SELECT bot_id, user_id FROM users WHERE bot_id = ?", (int(arg),)
-        elif kind == "owners":
-            sql, args = "SELECT DISTINCT 0, owner_id FROM bots", ()
-        elif kind == "agents":
-            sql, args = "SELECT DISTINCT bot_id, referrer_id FROM users WHERE referrer_id IS NOT NULL", ()
-        elif kind == "subscribers":
-            sql, args = f"SELECT DISTINCT s.bot_id, s.user_id {active}", (now,)
-        elif kind == "plan" and arg:
-            sql, args = f"SELECT DISTINCT s.bot_id, s.user_id {active} AND p.code = ?", (now, arg)
-        else:
-            raise core.UserError("مقصد: all | bot:ID | owners | agents | subscribers | plan:CODE")
+    # ---------- تیکت ----------
+    def ticket(self, ticket_id):
+        return self.one("SELECT * FROM tickets WHERE id = ?", ticket_id)
+
+    def open_ticket(self, bot_id, user_id, category, text, media=None):
         with self.tx():
-            bid = self.db.execute("INSERT INTO broadcasts (text, send_at) VALUES (?, ?)",
-                                  (text, send_at or now)).lastrowid
-            # کاربرانی که دریافت پیام همگانی را خاموش کرده‌اند کنار گذاشته می‌شوند
-            n = self.db.execute(
-                f"INSERT INTO deliveries (broadcast_id, bot_id, user_id) WITH t(b, u) AS ({sql}) "
-                f"SELECT {int(bid)}, b, u FROM t WHERE NOT EXISTS "
-                "(SELECT 1 FROM users WHERE users.bot_id = t.b AND users.user_id = t.u AND users.notify = 0)",
-                args).rowcount
+            if category not in TICKET_CATEGORIES:
+                raise core.UserError("دسته‌بندی نامعتبر است.")
+            if self.one("SELECT COUNT(*) c FROM tickets WHERE bot_id = ? AND user_id = ? AND status != 'closed'",
+                        bot_id, user_id)["c"] >= MAX_OPEN_TICKETS:
+                raise core.UserError("چند تیکت باز داری؛ اول یکی را ببند یا همان را ادامه بده.")
+            now = int(time.time())
+            tid = self.db.execute("INSERT INTO tickets (bot_id, user_id, category, created_at, updated_at) "
+                                  "VALUES (?,?,?,?,?)", (bot_id, user_id, category, now, now)).lastrowid
+            self._ticket_message(tid, user_id, text, media)
+        return tid
+
+    def _ticket_message(self, ticket_id, author, text, media=None, staff=False, internal=False):
+        """media: (نوع، file_id، شماره‌ی رباتی که فایل را گرفته)."""
+        text = (text or "").strip()[:2000]
+        if not text and not media:
+            raise core.UserError("متن پیام خالی است.")
+        self.db.execute("INSERT INTO ticket_messages (ticket_id, author, staff, internal, text, media_type, file_id, "
+                        "file_bot, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (ticket_id, author, int(staff), int(internal), text, *(media or (None, None, None)),
+                         int(time.time())))
+
+    def ticket_reply(self, ticket_id, author, text, media=None, staff=False, internal=False):
+        """یادداشت داخلی وضعیت را تغییر نمی‌دهد. روی تیکت بسته پیامی ثبت نمی‌شود."""
+        with self.tx():
+            t = self.ticket(ticket_id)
+            if not t or (t["status"] == "closed" and not internal):
+                raise core.UserError("تیکت بسته است یا پیدا نشد.")
+            self._ticket_message(ticket_id, author, text, media, staff, internal)
+            if internal:
+                return t
+            # تیکتی که هنوز پاسخی نگرفته «تازه» می‌ماند
+            status = "answered" if staff else ("new" if t["status"] == "new" else "waiting")
+            self.db.execute("UPDATE tickets SET status = ?, updated_at = ?, assignee = COALESCE(assignee, ?) "
+                            "WHERE id = ?", (status, int(time.time()), author if staff else None, ticket_id))
+        return self.ticket(ticket_id)
+
+    def ticket_messages(self, ticket_id, internal=False, page=0, size=6):
+        """صفحه‌ی ۰ تازه‌ترین پیام‌ها؛ ترتیب داخل صفحه زمانی است."""
+        where = "ticket_id = ?" + ("" if internal else " AND internal = 0")
+        total = self.one(f"SELECT COUNT(*) c FROM ticket_messages WHERE {where}", ticket_id)["c"]
+        rows = self.q(f"SELECT * FROM ticket_messages WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                      ticket_id, size, page * size)
+        return rows[::-1], total
+
+    def close_ticket(self, ticket_id):
+        if not self.db.execute("UPDATE tickets SET status = 'closed', closed_at = ?, updated_at = ? WHERE id = ? "
+                               "AND status != 'closed'", (int(time.time()), int(time.time()), ticket_id)).rowcount:
+            raise core.UserError("تیکت قبلاً بسته شده یا پیدا نشد.")
+
+    def reopen_ticket(self, ticket_id):
+        if not self.db.execute("UPDATE tickets SET status = 'waiting', closed_at = NULL, updated_at = ? WHERE id = ? "
+                               "AND status = 'closed'", (int(time.time()), ticket_id)).rowcount:
+            raise core.UserError("تیکت بسته‌ای با این شماره نیست.")
+
+    def set_ticket(self, ticket_id, field, value, actor):
+        if field not in ("priority", "assignee") or not self.db.execute(
+                f"UPDATE tickets SET {field} = ?, updated_at = ? WHERE id = ?",
+                (value, int(time.time()), ticket_id)).rowcount:
+            raise core.UserError("تیکت پیدا نشد.")
+        self.audit(actor, f"ticket_{field}", f"{ticket_id}={value}")
+
+    # ---------- اعلان‌ها ----------
+    def once(self, key):
+        """True فقط بار اول؛ جلوی اعلان تکراری پس از Restart را می‌گیرد."""
+        return self.db.execute("INSERT OR IGNORE INTO notices (key, created_at) VALUES (?, ?)",
+                               (key, int(time.time()))).rowcount == 1
+
+    # ---------- پیام همگانی ----------
+    def audience(self, target, now=None):
+        """SQL گیرنده‌ها (bot_id, user_id).
+        target: all | active | inactive | new | subs | nosubs | expired | agent | bot:ID | owners | agents (معرف‌ها)
+        | subscribers | plan:CODE"""
+        kind, _, arg = target.partition(":")
+        now = int(now or time.time())
+        live = "FROM subscriptions s JOIN plans p ON p.id = s.plan_id WHERE s.status = 'active' AND s.expires_at > ?"
+        mine = "s.bot_id = u.bot_id AND s.user_id = u.user_id"
+        has = f"EXISTS (SELECT 1 FROM subscriptions s WHERE {mine} AND s.status = 'active' AND s.expires_at > ?)"
+        users = "SELECT u.bot_id, u.user_id FROM users u WHERE "
+        fixed = {
+            "all": (users + "1", ()),
+            "active": (users + "u.last_seen > ?", (now - 7 * DAY,)),
+            "inactive": (users + "COALESCE(u.last_seen, u.created_at) <= ?", (now - 30 * DAY,)),
+            "new": (users + "u.created_at > ?", (now - 7 * DAY,)),
+            "subs": (f"SELECT DISTINCT s.bot_id, s.user_id {live}", (now,)),
+            "subscribers": (f"SELECT DISTINCT s.bot_id, s.user_id {live}", (now,)),
+            "nosubs": (users + f"NOT {has}", (now,)),
+            "expired": (users + f"NOT {has} AND EXISTS (SELECT 1 FROM subscriptions s WHERE {mine} "
+                        "AND s.expires_at <= ?)", (now, now)),
+            "agent": ("SELECT bot_id, user_id FROM agents WHERE status = 'approved'", ()),
+            "owners": ("SELECT DISTINCT 0, owner_id FROM bots", ()),
+            "agents": ("SELECT DISTINCT bot_id, referrer_id FROM users WHERE referrer_id IS NOT NULL", ()),
+        }
+        if kind in fixed:
+            return fixed[kind]
+        if kind == "bot" and arg.isdigit():
+            return users + "u.bot_id = ?", (int(arg),)
+        if kind == "plan" and arg:
+            return f"SELECT DISTINCT s.bot_id, s.user_id {live} AND p.code = ?", (now, arg)
+        raise core.UserError("مقصد: all | bot:ID | owners | agents | subscribers | plan:CODE")
+
+    # کاربرانی که دریافت پیام همگانی را خاموش کرده‌اند کنار گذاشته می‌شوند
+    _WANTED = ("FROM t WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.bot_id = t.b AND users.user_id = t.u "
+               "AND users.notify = 0)")
+
+    def audience_size(self, target):
+        sql, args = self.audience(target)
+        return self.one(f"WITH t(b, u) AS ({sql}) SELECT COUNT(*) c {self._WANTED}", *args)["c"]
+
+    def create_broadcast(self, target, text, send_at=None, actor=None, media_type=None, button=None):
+        sql, args = self.audience(target)
+        now = int(time.time())
+        with self.tx():
+            bid = self.db.execute(
+                "INSERT INTO broadcasts (text, send_at, media_type, button_text, button_url, created_by, created_at) "
+                "VALUES (?,?,?,?,?,?,?)", (text, send_at or now, media_type, *(button or (None, None)), actor,
+                                           now)).lastrowid
+            n = self.db.execute(f"INSERT INTO deliveries (broadcast_id, bot_id, user_id) WITH t(b, u) AS ({sql}) "
+                                f"SELECT {int(bid)}, b, u {self._WANTED}", args).rowcount
         return bid, n
 
     def due_deliveries(self, limit=20):
-        return self.q("SELECT d.*, b.text FROM deliveries d JOIN broadcasts b ON b.id = d.broadcast_id "
+        return self.q("SELECT d.*, b.text, b.media_type, b.button_text, b.button_url FROM deliveries d "
+                      "JOIN broadcasts b ON b.id = d.broadcast_id "
                       "WHERE d.status = 'pending' AND b.send_at <= ? LIMIT ?", int(time.time()), limit)
 
-    def mark_delivery(self, row, status):
-        self.db.execute("UPDATE deliveries SET status = ? WHERE broadcast_id = ? AND bot_id = ? AND user_id = ?",
-                        (status, row["broadcast_id"], row["bot_id"], row["user_id"]))
+    def mark_delivery(self, row, status, error=None):
+        self.db.execute("UPDATE deliveries SET status = ?, error = ? WHERE broadcast_id = ? AND bot_id = ? "
+                        "AND user_id = ?", (status, error, row["broadcast_id"], row["bot_id"], row["user_id"]))
+
+    def stop_broadcast(self, broadcast_id, actor):
+        """ارسال‌نشده‌ها «cancelled» می‌شوند تا کد نسخه‌ی قبل هم آن‌ها را نفرستد."""
+        with self.tx():
+            if not self.db.execute("UPDATE deliveries SET status = 'cancelled' WHERE broadcast_id = ? "
+                                   "AND status = 'pending'", (broadcast_id,)).rowcount:
+                raise core.UserError("چیزی برای توقف نمانده است.")
+            self.db.execute("UPDATE broadcasts SET stopped = 1 WHERE id = ?", (broadcast_id,))
+            self.audit(actor, "broadcast_stop", broadcast_id)
+
+    def broadcast_counts(self, broadcast_id):
+        return {r["status"]: r["c"] for r in self.q(
+            "SELECT status, COUNT(*) c FROM deliveries WHERE broadcast_id = ? GROUP BY status", broadcast_id)}
 
     def finished_broadcasts(self):
-        rows = self.q("SELECT b.id, SUM(d.status = 'sent') sent, SUM(d.status = 'failed') failed FROM broadcasts b "
+        rows = self.q("SELECT b.id, b.created_by, SUM(d.status = 'sent') sent, SUM(d.status = 'failed') failed, "
+                      "SUM(d.status = 'cancelled') cancelled FROM broadcasts b "
                       "JOIN deliveries d ON d.broadcast_id = b.id WHERE b.reported = 0 GROUP BY b.id "
-                      "HAVING SUM(d.status = 'pending') = 0")
+                      "HAVING SUM(d.status IN ('pending','sending')) = 0")
         for r in rows:
             self.db.execute("UPDATE broadcasts SET reported = 1 WHERE id = ?", (r["id"],))
         return rows
+
+    def recover_deliveries(self):
+        """ارسالی که وسطش سرویس قطع شده معلوم نیست رسیده یا نه؛ دوباره فرستاده نمی‌شود."""
+        self.db.execute("UPDATE deliveries SET status = 'failed', error = 'interrupted' WHERE status = 'sending'")
 
     # ---------- پشتیبان ----------
     def backup(self, directory, keep=3, extra_files=()):

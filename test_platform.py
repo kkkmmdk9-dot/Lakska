@@ -248,7 +248,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v7"))
+        self.assertTrue(os.path.exists(path + ".before-v8"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -296,11 +296,11 @@ class Migration(unittest.TestCase):
     def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
         path = v1_database()
         s = platform.Platform(path)
-        self.assertEqual((version(path), s.balance(0, 5)), (7, 700))
-        self.assertEqual(version(path + ".before-v7"), 1)
-        os.remove(path + ".before-v7")
+        self.assertEqual((version(path), s.balance(0, 5)), (8, 700))
+        self.assertEqual(version(path + ".before-v8"), 1)
+        os.remove(path + ".before-v8")
         platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
-        self.assertFalse(os.path.exists(path + ".before-v7"))
+        self.assertFalse(os.path.exists(path + ".before-v8"))
 
     def test_failed_backup_or_migration_changes_nothing(self):
         path = v1_database()
@@ -325,7 +325,7 @@ class Migration(unittest.TestCase):
         old.seen(0, 5)
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v7")), (7, 2))
+        self.assertEqual((version(path), version(path + ".before-v8")), (8, 2))
         self.assertEqual((s.user(0, 5)["notify"], s.permissions(5)), (1, set()))
         s.seen(0, 6)  # همان INSERT نسخه‌ی قبل، برای بازگشت
 
@@ -434,6 +434,8 @@ class FakeTelegram(BaseRequest):
         return 5
 
     async def do_request(self, url, method, request_data=None, **kwargs):
+        if "/file/bot" in url:
+            return 200, b"FILEBYTES"
         token, _, name = url.split("/bot", 1)[1].partition("/")
         params = request_data.parameters if request_data else {}
         tg_id = int(token.split(":")[0])
@@ -443,6 +445,14 @@ class FakeTelegram(BaseRequest):
         elif name in ("sendMessage", "editMessageText"):
             result = {"message_id": len(FakeTelegram.calls), "date": int(time.time()),
                       "chat": {"id": params.get("chat_id", 1), "type": "private"}, "text": params.get("text", "")}
+        elif name == "getFile":
+            result = {"file_id": params["file_id"], "file_unique_id": "u", "file_path": "docs/x", "file_size": 9}
+        elif name in ("sendPhoto", "sendVideo", "sendDocument"):
+            kind = name[4:].lower()
+            item = {"file_id": f"cached-{tg_id}", "file_unique_id": "u", "width": 1, "height": 1, "duration": 1}
+            result = {"message_id": len(FakeTelegram.calls), "date": int(time.time()),
+                      "chat": {"id": params.get("chat_id", 1), "type": "private"},
+                      kind: [item] if kind == "photo" else item}
         elif name == "getUpdates":
             await asyncio.sleep(0.05)
             result = []
@@ -629,7 +639,7 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("کاربران", await self.say(self.mother, 1, "/admin"))
         self.assertIn("نقش", await self.say(self.mother, 1, "/addadmin 50"))
         self.assertIn("پشتیبانی", (await self.press(self.mother, 1, "adm:role:50:support"))[0])
-        self.assertEqual(self.s.permissions(50), {"users.view", "users.note"})
+        self.assertEqual(self.s.permissions(50), {"users.view", "users.note", "tickets.manage"})
 
         await self.say(self.mother, 50, "/start")
         self.assertIn("یادداشت ذخیره", await self.say(self.mother, 50, "/note 0 100 خوش‌حساب"))
@@ -639,7 +649,7 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
         for data in ("adm:blk:0:100:1", "adm:staff", "adm:perm:50:settings.manage", "adm:role:50:super_admin",
                      "adm:audit:0", "adm:bogus"):
             self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0], data)
-        self.assertEqual((self.s.permissions(50), self.s.is_blocked(0, 100)), ({"users.view", "users.note"}, False))
+        self.assertEqual((self.s.permissions(50), self.s.is_blocked(0, 100)), ({"users.view", "users.note", "tickets.manage"}, False))
 
         await self.press(self.mother, 1, "adm:perm:50:users.block")
         await self.press(self.mother, 50, "adm:blk:0:100:1")
@@ -778,7 +788,7 @@ class Finance(unittest.TestCase):
                        "VALUES (0, 5, 'wallet', 700, 'topup', 't', 't', 1)")
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v7"), s.balance(0, 5)), (7, 4, 700))
+        self.assertEqual((version(path), version(path + ".before-v8"), s.balance(0, 5)), (8, 4, 700))
         s.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
                      "VALUES (0, 5, 'wallet', 1, 'topup', 'u', 'u', 1)")  # INSERT نسخه‌ی قبل، برای بازگشت
         s.add_plan("x", "x")
@@ -969,7 +979,7 @@ class Growth(unittest.TestCase):
         old.db.execute("INSERT INTO discounts VALUES ('OLD', 25, 3, 2)")
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v7")), (7, 5))
+        self.assertEqual((version(path), version(path + ".before-v8")), (8, 5))
         self.assertEqual(s.quote(0, {"id": 0, "code": "x", "price": 100}, "OLD"), 75)
         self.assertEqual(s.one("SELECT uses FROM discounts")["uses"], 2)
 
@@ -1456,12 +1466,237 @@ class Engine(BotFlow):
         self.assertEqual([os.path.exists(p) for p in (keep, orphan, busy + ".ext")], [True, False, True])
 
 
+def sent(method, since=0):
+    return [(bot, p) for bot, name, p in FakeTelegram.calls[since:] if name == method]
+
+
+class SupportStore(unittest.TestCase):
+    def test_v7_upgrade_is_backed_up_and_additive(self):
+        path = os.path.join(tempfile.mkdtemp(), "v7.db")
+        with mock.patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:7]):
+            s = platform.Platform(path)
+            s.seen(0, 5)
+            fund(s, 0, 5, 700)
+            s.db.execute("INSERT INTO broadcasts (text, send_at) VALUES ('old', 1)")
+            s.db.execute("INSERT INTO deliveries (broadcast_id, bot_id, user_id) VALUES (1, 0, 5)")
+            s.db.close()
+        s = platform.Platform(path)
+        self.assertEqual((version(path), version(path + ".before-v8"), s.balance(0, 5)), (8, 7, 700))
+        self.assertEqual([r["text"] for r in s.due_deliveries()], ["old"])
+        # کد قبلی با ستون‌های نام‌دار درج می‌کند
+        s.db.execute("INSERT INTO broadcasts (text, send_at) VALUES ('rollback', 1)")
+        s.db.execute("INSERT INTO deliveries (broadcast_id, bot_id, user_id) VALUES (2, 0, 5)")
+
+    def test_tickets_lifecycle_and_isolation(self):
+        s = fresh()
+        s.seen(0, 5)
+        self.assertRaises(sqlite3.IntegrityError, s.open_ticket, 9, 5, "download", "x")
+        tid = s.open_ticket(0, 5, "download", "کار نمی‌کند")
+        s.ticket_reply(tid, 5, "باز هم")
+        self.assertEqual(s.ticket(tid)["status"], "new")
+        s.ticket_reply(tid, 1, "محرمانه", staff=True, internal=True)
+        self.assertEqual(s.ticket(tid)["status"], "new")
+        t = s.ticket_reply(tid, 1, "درست شد", staff=True)
+        self.assertEqual((t["status"], t["assignee"]), ("answered", 1))
+        self.assertEqual(s.ticket_reply(tid, 5, "نه")["status"], "waiting")
+        self.assertNotIn("محرمانه", [m["text"] for m in s.ticket_messages(tid)[0]])
+        self.assertIn("محرمانه", [m["text"] for m in s.ticket_messages(tid, internal=True)[0]])
+        s.close_ticket(tid)
+        for bad in (lambda: s.ticket_reply(tid, 5, "x"), lambda: s.close_ticket(tid),
+                    lambda: s.open_ticket(0, 5, "nope", "x"), lambda: s.open_ticket(0, 5, "bug", " ")):
+            self.assertRaises(core.UserError, bad)
+        s.reopen_ticket(tid)
+        for i in range(platform.MAX_OPEN_TICKETS - 1):
+            s.open_ticket(0, 5, "bug", str(i))
+        self.assertRaises(core.UserError, s.open_ticket, 0, 5, "bug", "extra")
+        self.assertEqual(s.one("SELECT COUNT(*) c FROM tickets")["c"], platform.MAX_OPEN_TICKETS)
+
+    def test_audience_opt_out_stop_and_interrupted_send(self):
+        s = fresh()
+        for uid in (5, 6, 7):
+            s.seen(0, uid)
+        s.db.execute("UPDATE users SET notify = 0 WHERE user_id = 7")
+        for target in ("all", "active", "inactive", "new", "subs", "nosubs", "expired", "agent", "owners",
+                       "agents", "bot:0"):
+            s.audience_size(target)
+        self.assertEqual((s.audience_size("all"), s.audience_size("nosubs"), s.audience_size("subs")), (2, 2, 0))
+        bid, n = s.create_broadcast("all", "t")
+        rows = s.due_deliveries()
+        s.mark_delivery(rows[0], "sending")
+        s.stop_broadcast(bid, 1)
+        self.assertEqual(s.due_deliveries(), [])
+        s.recover_deliveries()
+        self.assertEqual(s.broadcast_counts(bid), {"failed": 1, "cancelled": 1})
+        self.assertRaises(core.UserError, s.stop_broadcast, bid, 1)
+
+
+class SupportFlow(BotFlow):
+    async def child(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        return bots.CHILDREN[1]
+
+    async def media(self, application, uid, caption="", size=10):
+        self.n += 1
+        message = {"message_id": self.n, "date": int(time.time()), "caption": caption,
+                   "photo": [{"file_id": "pic", "file_unique_id": "p", "width": 1, "height": 1, "file_size": size}],
+                   "chat": {"id": uid, "type": "private"}, "from": {"id": uid, "is_bot": False, "first_name": "u"}}
+        before = len(FakeTelegram.calls)
+        await application.process_update(Update.de_json({"update_id": self.n, "message": message}, application.bot))
+        return "\n".join(str(p.get("text", "")) for _, _, p in FakeTelegram.calls[before:])
+
+    async def test_ticket_from_child_bot_answered_in_mother(self):
+        child = await self.child()
+        await self.say(child, 5, "/start")
+        self.assertIn("tk:new", (await self.press(child, 5, "tk:home"))[1])
+        await self.say(child, 5, "/support")
+        await self.press(child, 5, "tk:cat:download")
+        self.assertIn("۱۰ مگابایت", await self.media(child, 5, "بزرگ", size=20 * MB))
+        before = len(FakeTelegram.calls)
+        self.assertIn("تیکت #1", await self.media(child, 5, "خطا https://t.me/x/1"))
+        self.assertTrue([1 for bot, p in sent("sendMessage", before) if bot == 111111 and p["chat_id"] == 1])
+        self.assertEqual(self.s.ticket(1)["bot_id"], 1)
+
+        text, buttons = await self.press(self.mother, 1, "ta:v:1:0")
+        self.assertIn("خطا", text)
+        fid = next(d for d in buttons if d.startswith("ta:f:"))
+        before = len(FakeTelegram.calls)
+        await self.press(self.mother, 1, fid)          # پیوست از ربات فرزند به مادر
+        self.assertEqual([bot for bot, _ in sent("sendPhoto", before)], [111111])
+
+        await self.press(self.mother, 1, "ta:n:1")
+        await self.say(self.mother, 1, "راز")
+        before = len(FakeTelegram.calls)
+        await self.press(self.mother, 1, "ta:r:1")
+        await self.say(self.mother, 1, "درست شد")
+        self.assertTrue([1 for bot, p in sent("sendMessage", before) if bot == 222222 and p["chat_id"] == 5])
+        text = (await self.press(child, 5, "tk:v:1:0"))[0]
+        self.assertIn("درست شد", text)
+        self.assertNotIn("راز", text)
+
+        # کاربر دیگر، و همان کاربر در ربات دیگر، تیکت را نمی‌بیند
+        for application, uid in ((child, 6), (self.mother, 5)):
+            for data in ("tk:v:1:0", "tk:cy:1", "tk:r:1", "tk:" + fid[3:]):
+                self.assertNotIn("خطا", (await self.press(application, uid, data))[0], data)
+        self.assertEqual(self.s.ticket(1)["status"], "answered")
+        self.assertEqual((await self.press(child, 1, "ta:v:1:0"))[0], "")
+
+        await self.press(self.mother, 1, "ta:p:1:1")
+        await self.press(self.mother, 1, "ta:asy:1:1")
+        await self.press(self.mother, 1, "ta:cy:1")
+        self.assertEqual(tuple(self.s.ticket(1)[k] for k in ("status", "priority", "assignee")), ("closed", 1, 1))
+        await self.press(self.mother, 1, "ta:o:1")
+        await self.press(child, 5, "tk:r:1")
+        await self.say(child, 5, "دوباره")
+        await self.press(child, 5, "tk:cy:1")
+        self.assertEqual(self.s.ticket(1)["status"], "closed")
+        await self.press(self.mother, 1, "ta:find")
+        self.assertIn("نتیجه: 1", await self.say(self.mother, 1, "#1"))
+
+    async def test_support_permission(self):
+        await self.say(self.mother, 50, "/start")
+        self.s.open_ticket(0, 50, "bug", "x")
+        self.assertEqual((await self.press(self.mother, 50, "ta:v:1:0"))[0], "")
+        self.s.set_role(50, "support", 1)
+        self.assertIn("تیکت #1", (await self.press(self.mother, 50, "ta:v:1:0"))[0])
+        for data in ("bc:new", "nt:home"):
+            self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0])
+
+    async def test_broadcast_draft_button_media_and_report(self):
+        child = await self.child()
+        await self.say(child, 5, "/start")
+        await self.press(self.mother, 1, "bc:t:bot:1")
+        await self.media(self.mother, 1, "خبر")
+        draft = self.mother.user_data[1]["draft"]
+        n = draft["nonce"]
+        self.assertEqual(self.s.one("SELECT COUNT(*) c FROM broadcasts")["c"], 0)
+        await self.press(self.mother, 1, f"bc:btn:{n}")
+        self.assertIn("مثال", await self.say(self.mother, 1, "بد"))
+        await self.say(self.mother, 1, "کانال | https://t.me/name")
+        before = len(FakeTelegram.calls)
+        await self.press(self.mother, 1, f"bc:pre:{n}")
+        self.assertEqual(len(sent("sendPhoto", before)), 1)
+        await self.press(self.mother, 1, f"bc:go:{n}")
+        self.assertIn("منقضی", (await self.press(self.mother, 1, f"bc:go:{n}"))[0])
+        self.assertEqual(self.s.one("SELECT COUNT(*) c FROM broadcasts")["c"], 1)
+        before = len(FakeTelegram.calls)
+        await bots.send_due()
+        (bot, params), = sent("sendPhoto", before)
+        self.assertEqual((bot, params["chat_id"]), (222222, 5))
+        self.assertIn("t.me/name", str(params["reply_markup"]))
+        import sarfix_broadcast
+        self.assertFalse(os.path.exists(sarfix_broadcast.media_path(1)))
+        text = (await self.press(self.mother, 1, "bc:v:1"))[0]
+        self.assertIn("موفق: 1", text)
+        self.assertIn("100٪", text)
+
+    async def test_broadcast_schedule_and_stop(self):
+        await self.say(self.mother, 5, "/start")
+        await self.press(self.mother, 1, "bc:t:all")
+        await self.say(self.mother, 1, "سلام https://t.me/x/1")
+        n = self.mother.user_data[1]["draft"]["nonce"]
+        await self.press(self.mother, 1, f"bc:when:{n}")
+        await self.say(self.mother, 1, "90")
+        await self.press(self.mother, 1, f"bc:go:{n}")
+        self.assertEqual(self.s.due_deliveries(), [])
+        self.assertIn("bc:stop:1", (await self.press(self.mother, 1, "bc:v:1"))[1])
+        await self.press(self.mother, 1, "bc:stop:1")
+        self.assertIn("متوقف", (await self.press(self.mother, 1, "bc:stopy:1"))[0])
+        self.s.db.execute("UPDATE broadcasts SET send_at = 0")
+        before = len(FakeTelegram.calls)
+        await bots.send_due()
+        self.assertFalse([1 for _, p in sent("sendMessage", before) if p["chat_id"] == 5])
+
+    async def test_notifications_toggle_and_scheduled_once(self):
+        import sarfix_notify as notices
+        await self.say(self.mother, 5, "/start")
+        plan(self.s)
+        fund(self.s, 0, 5, 5000)
+        before = len(FakeTelegram.calls)
+        self.assertIn("رسید خرید", await self.say(self.mother, 5, "/buy 10g"))
+        self.assertIn("رسید تمدید", await self.say(self.mother, 5, "/buy 10g"))
+        await self.press(self.mother, 1, "nt:set:purchase:0")
+        self.assertEqual(self.s.setting("notif_purchase"), "0")
+        self.s.db.execute("UPDATE subscriptions SET expires_at = ? WHERE id = 1", (int(time.time()) + 3600,))
+        self.s.db.execute("UPDATE subscriptions SET used_bytes = volume_bytes WHERE id = 2")
+        before = len(FakeTelegram.calls)
+        await notices.scan()
+        await notices.scan()
+        texts = [p["text"] for _, p in sent("sendMessage", before)]
+        self.assertEqual(len(texts), 2, texts)
+        self.s.db.execute("UPDATE subscriptions SET expires_at = ? WHERE id = 1", (int(time.time()) - 10,))
+        await self.press(self.mother, 1, "nt:set:sub_expired:0")
+        before = len(FakeTelegram.calls)
+        await notices.scan()
+        await self.press(self.mother, 1, "nt:set:sub_expired:1")
+        await notices.scan()
+        self.assertFalse([1 for _, p in sent("sendMessage", before) if p["chat_id"] == 5])
+
+    async def test_every_support_button_answers(self):
+        await self.child()
+        await self.say(self.mother, 5, "/start")
+        self.s.open_ticket(0, 5, "bug", "x")
+        self.s.create_broadcast("all", "t")
+        for uid, start in ((1, ["ta:home", "bc:home", "nt:home"]), (5, ["tk:home"])):
+            seen, queue = set(), list(start)
+            while queue:
+                data = queue.pop()
+                if data in seen or data.startswith(("nt:set", "adm:", "fin:", "w:")):
+                    continue
+                seen.add(data)
+                text, more = await self.press(self.mother, uid, data)
+                self.assertTrue(text, data)
+                self.assertNotIn("❌", text, data)
+                self.assertTrue(all(len(d.encode()) <= 64 for d in more), data)
+                queue += more
+
+
 # Engine و FinanceFlow فقط کمک‌متدهای BotFlow را می‌خواهند، نه اجرای دوباره‌ی تست‌هایش
 for _name in [n for n in vars(BotFlow) if n.startswith("test_")]:
     setattr(Engine, _name, None)
     setattr(FinanceFlow, _name, None)
     setattr(GrowthFlow, _name, None)
     setattr(PanelFlow, _name, None)
+    setattr(SupportFlow, _name, None)
 
 
 if __name__ == "__main__":

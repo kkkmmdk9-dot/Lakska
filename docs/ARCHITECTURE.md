@@ -8,13 +8,16 @@
 | ماژول | مسئولیت |
 | --- | --- |
 | `sarfix_app.py` | تنظیم محیط، دریافت فایل از Reader، وب‌سرور دانلود، پاکسازی |
-| `sarfix_bots.py` | ربات مادر و فرزند، دستورها، پیام همگانی، پشتیبان روزانه |
+| `sarfix_bots.py` | ربات مادر و فرزند، دستورها، پشتیبان روزانه |
 | `sarfix_downloads.py` | صف دانلود، اجرا، دکمه‌های دانلود، پنل دانلود و Reader |
 | `sarfix_platform.py` | داده و قواعد کسب‌وکار (کاربر، پلن، دفترکل، سهمیه، مجوز) |
 | `sarfix_finance.py` | خرید با تأیید، کیف پول کاربر و پنل مالی |
 | `sarfix_panel.py` | منوی مدیریت، داشبورد، گزارش‌ها، تنظیمات و منابع |
 | `sarfix_growth.py` | دعوت، نمایندگی، کد هدیه و کمپین |
 | `sarfix_users.py` | حساب کاربر، پنل کاربران، مدیران و گزارش عملیات |
+| `sarfix_support.py` | تیکت کاربر (`tk:`) و پنل پشتیبانی (`ta:`) |
+| `sarfix_broadcast.py` | پیام همگانی (`bc:`) و صف ارسال |
+| `sarfix_notify.py` | رسید خرید، هشدار زمان‌بند اشتراک و روشن/خاموش اعلان‌ها (`nt:`) |
 | `sarfix_roles.py` | تعریف نقش‌ها و مجوزها |
 | `sarfix_migrations.py` | ساختار دیتابیس، Migration، پشتیبان پیش از آن |
 | `sarfix_settings.py` | تعریف و اعتبارسنجی تنظیمات |
@@ -25,7 +28,7 @@
 
 ## دیتابیس و Migration
 
-- نسخه در `PRAGMA user_version`. نسخه ۱: جدول‌های پلتفرم. نسخه ۲: `settings_log` و Triggerهای Tenant. نسخه ۳: ستون‌های پروفایل در `users` و جدول `admins`. نسخه ۴: ستون‌های صف در `jobs` و جدول `reader_state`. نسخه ۵: ستون‌های مالی در `ledger`، `topups`، `withdrawals`، `purchases` و `plans`. نسخه ۶: جدول‌های `codes`، `code_uses`، `campaigns` و `agents`. نسخه ۷: جدول `expenses`.
+- نسخه در `PRAGMA user_version`. نسخه ۱: جدول‌های پلتفرم. نسخه ۲: `settings_log` و Triggerهای Tenant. نسخه ۳: ستون‌های پروفایل در `users` و جدول `admins`. نسخه ۴: ستون‌های صف در `jobs` و جدول `reader_state`. نسخه ۵: ستون‌های مالی در `ledger`، `topups`، `withdrawals`، `purchases` و `plans`. نسخه ۶: جدول‌های `codes`، `code_uses`، `campaigns` و `agents`. نسخه ۷: جدول `expenses`. نسخه ۸: جدول‌های `tickets`، `ticket_messages`، `notices`، `broadcast_files` و ستون‌های تازه `broadcasts` و `deliveries`.
 - Migration فقط افزایشی است و هر نسخه در یک تراکنش اجرا می‌شود.
 - پیش از Migration، دیتابیسِ دارای داده در `sarfix.db.before-vN` کپی و با `integrity_check` بررسی می‌شود. اگر نشود، سرویس بالا نمی‌آید و دیتابیس دست‌نخورده می‌ماند.
 - Migration تازه: یک رشته SQL به انتهای `MIGRATIONS` اضافه کنید. نسخه‌های منتشرشده را ویرایش نکنید. جدول دارای `bot_id` را در همان Migration با Trigger محافظت کنید.
@@ -54,6 +57,12 @@ Trigger دیتابیس روی `users, ledger, subscriptions, purchases, jobs, to
 - ردیف `bots` حذف نمی‌شود؛ ربات غیرفعال می‌شود.
 
 محدودیت: Trigger فقط نوشتن را کنترل می‌کند و ردیف‌های قبلی را بررسی نمی‌کند. فیلتر خواندن با `bot_id` همچنان بر عهده کد است. Foreign Key نداریم، چون افزودنش بازسازی جدول‌ها را لازم دارد.
+
+## پیام همگانی و اعلان‌ها
+
+- صف در جدول `deliveries` است. پیش از ارسال `sending` ثبت می‌شود؛ پس از Restart این ردیف‌ها `failed` می‌شوند تا پیام تکراری نرود. توقف، ردیف‌های ارسال‌نشده را `cancelled` می‌کند.
+- `file_id` تلگرام مخصوص هر ربات است: رسانه همگانی تا پایان ارسال در `<data>/broadcasts/` می‌ماند و پیوست تیکت برای ربات دیگر دوباره بارگذاری می‌شود.
+- روشن و خاموش اعلان‌ها تنظیمات `notif_*` است. هشدارهای زمان‌بند هر ۱۰ دقیقه بررسی و با جدول `notices` یک بار فرستاده می‌شوند.
 
 ## تنظیمات
 

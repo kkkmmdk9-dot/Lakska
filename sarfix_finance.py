@@ -91,12 +91,14 @@ async def on_purchase(update, ctx):
         if action == "code":
             return await ask(update, ctx, ("code", plan_id), "کد تخفیف را بفرست.", f"buy:{plan_id}")
         # کلید یکتا = همان صفحه‌ی تأیید؛ دو بار زدن دکمه دو بار پول کم نمی‌کند
-        b.STORE.buy(bot_id, uid, plan_id, f"btn:{bot_id}:{uid}:{args[3]}",
+        pid = b.STORE.buy(bot_id, uid, plan_id, f"btn:{bot_id}:{uid}:{args[3]}",
                     code=args[2] or None, expected=int(args[1]))
     except core.UserError:
         await q.answer()
         raise
     await show(update, "✅ پلن فعال شد.", [back("w:subs", "📦 اشتراک‌های من"), back("w:home", "👛 کیف پول")])
+    import sarfix_notify as notices
+    await notices.receipt(pid)
 
 
 # ---------------- کیف پول کاربر ----------------
@@ -227,7 +229,8 @@ async def decide(actor, table, rid, approve):
         b.not_own_money(actor, r["user_id"])
     fn = b.STORE.decide_topup if table == "topups" else b.STORE.decide_withdrawal
     r = fn(rid, approve, actor)
-    await b.notify(r["bot_id"], r["user_id"], f"{'شارژ کیف پول' if table == 'topups' else 'برداشت'} "
+    event = ("topup_ok" if approve else "topup_no") if table == "topups" else "withdraw_done"
+    await b.alert(event, r["bot_id"], r["user_id"], f"{'شارژ کیف پول' if table == 'topups' else 'برداشت'} "
                                              f"{b.money(r['amount'])} {'تأیید' if approve else 'رد'} شد.")
 
 
@@ -384,7 +387,7 @@ async def on_finance(update, ctx):
             if r:
                 b.not_own_money(actor, r["user_id"])
             r = b.STORE.refund(ints[0], actor)
-            await b.notify(r["bot_id"], r["user_id"], f"خرید شما بازپرداخت شد: {b.money(r['price'])}")
+            await b.alert("wallet", r["bot_id"], r["user_id"], f"خرید شما بازپرداخت شد: {b.money(r['price'])}")
             view = purchase_view(actor, ints[0])
         elif action == "report":
             view = report_view()
@@ -429,7 +432,7 @@ async def on_finance(update, ctx):
             nonce, bot_id, uid, amount, reason = pending
             b.not_own_money(actor, uid)
             b.STORE.adjust(bot_id, uid, amount, reason, actor, nonce)
-            await b.notify(bot_id, uid, f"کیف پول شما اصلاح شد: {amount:+,}\nدلیل: {reason}")
+            await b.alert("wallet", bot_id, uid, f"کیف پول شما اصلاح شد: {amount:+,}\nدلیل: {reason}")
             view = user_view(actor, bot_id, uid)
         elif action == "s":
             view = sub_view(ints[0])

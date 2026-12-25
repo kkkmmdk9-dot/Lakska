@@ -12,7 +12,8 @@ import sarfix_roles as roles
 
 PAGE = 8
 FILTERS = {"all": "همه", "active": "فعال", "new": "جدید", "subs": "اشتراک‌دار", "nosubs": "بی‌اشتراک",
-           "expired": "منقضی", "blocked": "مسدود", "heavy": "پرمصرف", "pending": "پرداخت معوق"}
+           "expired": "منقضی", "blocked": "مسدود", "heavy": "پرمصرف", "pending": "پرداخت معوق",
+           "tickets": "تیکت باز"}
 
 
 def date(ts):
@@ -56,7 +57,7 @@ def account_view(bot_id, uid):
 def prefs_view(bot_id, uid):
     on = bool(b.STORE.user(bot_id, uid)["notify"])
     return (f"پیام‌های همگانی: {'روشن' if on else 'خاموش'}\n"
-            "اعلان‌های مربوط به خرید و پرداخت خودت همیشه ارسال می‌شوند.",
+            "اعلان‌های خرید، پرداخت و تیکت خودت جدا از این گزینه‌اند.",
             [[Btn("خاموش کردن پیام همگانی" if on else "روشن کردن پیام همگانی",
                   callback_data=f"acc:notify:{int(not on)}")],
              [Btn("↩️ بازگشت", callback_data="acc:me")]])

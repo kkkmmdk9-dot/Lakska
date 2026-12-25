@@ -42,6 +42,9 @@ def home_buttons(uid):
     items = [
         (may("reports.view"), "📊 داشبورد", "p:dash"),
         (may("users.view"), "👥 کاربران", "adm:users:all:0"),
+        (may("tickets.manage"), "🎫 تیکت‌ها", "ta:home"),
+        (may("broadcast.send"), "📢 پیام همگانی", "bc:home"),
+        (may("settings.manage"), "🔔 اعلان‌ها", "nt:home"),
         (may("bots.view", "bots.manage"), "🤖 ربات‌ها", "p:bots:0"),
         (may("finance.view", "plans.manage"), "💳 مالی و اشتراک", "fin:home"),
         (may("plans.manage", "agents.manage", "settings.manage", "finance.approve"), "🌱 کد و نمایندگان", "gr:home"),
@@ -78,6 +81,8 @@ def dashboard(actor):
                      f"{b.money(b.STORE.sales_between(month, 2 ** 40)[1])}")
         lines.append(f"در انتظار: {val('SELECT COUNT(*) FROM topups WHERE status = ?', 'pending')} واریز · "
                      f"{val('SELECT COUNT(*) FROM withdrawals WHERE status = ?', 'pending')} برداشت")
+    if b.can(actor, "tickets.manage"):
+        lines.append(f"تیکت باز: {val('SELECT COUNT(*) FROM tickets WHERE status != ?', 'closed')}")
     if b.can(actor, "agents.manage"):
         lines.append(f"درخواست نمایندگی: {val('SELECT COUNT(*) FROM agents WHERE status = ?', 'pending')}")
     return "\n".join(lines), [[Btn("🔄 تازه‌سازی", callback_data="p:dash")], HOME]

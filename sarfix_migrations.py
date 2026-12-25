@@ -145,7 +145,30 @@ CREATE TABLE expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL
   actor INTEGER NOT NULL, created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
 """
 
-MIGRATIONS = [V1, V2, V3, V4, V5, V6, V7]
+# پشتیبانی: تیکت، پیام همگانی کامل و اعلان‌ها. فقط جدول و ستون تازه.
+V8 = """
+CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  category TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', priority INTEGER NOT NULL DEFAULT 0, assignee INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER);
+CREATE INDEX tickets_status ON tickets (status, id);
+CREATE INDEX tickets_user ON tickets (bot_id, user_id);
+CREATE TABLE ticket_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, author INTEGER NOT NULL,
+  staff INTEGER NOT NULL DEFAULT 0, internal INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, media_type TEXT,
+  file_id TEXT, file_bot INTEGER, created_at INTEGER NOT NULL);
+CREATE INDEX ticket_messages_ticket ON ticket_messages (ticket_id, id);
+CREATE TABLE notices (key TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+CREATE TABLE broadcast_files (broadcast_id INTEGER NOT NULL, bot_id INTEGER NOT NULL, file_id TEXT NOT NULL,
+  PRIMARY KEY (broadcast_id, bot_id));
+""" + "".join(f"ALTER TABLE {t} ADD COLUMN {c};\n" for t, c in (
+    ("broadcasts", "media_type TEXT"), ("broadcasts", "button_text TEXT"), ("broadcasts", "button_url TEXT"),
+    ("broadcasts", "stopped INTEGER NOT NULL DEFAULT 0"), ("broadcasts", "created_by INTEGER"),
+    ("broadcasts", "created_at INTEGER"), ("deliveries", "error TEXT"))) + (
+    "CREATE TRIGGER tickets_tenant_insert BEFORE INSERT ON tickets WHEN NEW.bot_id != 0 AND NOT EXISTS "
+    "(SELECT 1 FROM bots WHERE id = NEW.bot_id) BEGIN SELECT RAISE(ABORT, 'unknown tenant'); END;\n"
+    "CREATE TRIGGER tickets_tenant_update BEFORE UPDATE OF bot_id ON tickets WHEN NEW.bot_id != OLD.bot_id "
+    "BEGIN SELECT RAISE(ABORT, 'tenant is immutable'); END;\n")
+
+MIGRATIONS = [V1, V2, V3, V4, V5, V6, V7, V8]
 
 
 def _has_data(db):
