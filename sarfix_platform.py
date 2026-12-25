@@ -2,7 +2,7 @@
 """SARFIX — لایه‌ی داده و قواعد کسب‌وکار (بدون تلگرام): Tenant، پلن، دفترکل، اشتراک، معرف،
 کانال تأییدشده، تاریخچه، پیام همگانی، Migration و پشتیبان. همه‌ی مبالغ عدد صحیح‌اند.
 bot_id=0 ربات مادر است؛ ربات‌های فرزند شناسه‌ی مثبت دارند."""
-import os, time, shutil, sqlite3
+import os, re, time, shutil, sqlite3
 from contextlib import contextmanager
 import sarfix_core as core
 import sarfix_migrations as migrations
@@ -15,6 +15,14 @@ DAY = 86400
 PLAN_FIELDS = {"title", "volume_bytes", "days", "price", "max_downloads", "max_file_bytes", "concurrency", "active",
                "description", "sort"}
 MAX_AMOUNT = 10 ** 12
+CODE_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+DISCOUNT_KINDS = ("percent", "amount")
+# بیشینه‌ی مقدار هر نوع کد؛ volume بر حسب گیگابایت و days بر حسب روز
+CODE_KINDS = {"percent": 100, "amount": MAX_AMOUNT, "credit": MAX_AMOUNT, "volume": 10000, "days": 3650}
+CODE_FIELDS = {"name", "value", "max_uses", "per_user", "starts_at", "ends_at", "min_amount", "plans", "bots",
+               "active", "campaign_id"}
+AGENT_STATUS = {"approved": ("pending", "rejected", "suspended", "revoked"), "rejected": ("pending",),
+                "suspended": ("approved",), "revoked": ("approved", "suspended")}  # مقصد: مبدأهای مجاز
 
 class Usage:
     """سهمیه‌ی رزروشده برای یک دانلود؛ دقیقاً یک بار commit یا release شود."""
@@ -333,14 +341,18 @@ class Platform(core.Store):
             raise core.UserError("درخواست در انتظاری با این شماره نیست.")
 
     # ---------- خرید، بازپرداخت ----------
-    def quote(self, bot_id, plan, code=None):
+    def quote(self, bot_id, plan, code=None, user_id=None, now=None):
         price = self.price_for(bot_id, plan)
         if not code:
             return price
-        d = self.one("SELECT * FROM discounts WHERE code = ? AND uses < max_uses", code)
-        if not d:
-            raise core.UserError("کد تخفیف نامعتبر یا تمام شده است.")
-        return price - price * d["percent"] // 100
+        c = self.check_code(code, bot_id, user_id, now)
+        if c["kind"] not in DISCOUNT_KINDS:
+            raise core.UserError("این کد هدیه است؛ از دکمه‌ی «🎁 کد هدیه» استفاده کن.")
+        if c["plans"] and plan["code"] not in c["plans"].split(","):
+            raise core.UserError("این کد برای این پلن نیست.")
+        if c["min_amount"] and price < c["min_amount"]:
+            raise core.UserError("مبلغ خرید کمتر از حداقلِ این کد است.")
+        return max(0, price - (price * c["value"] // 100 if c["kind"] == "percent" else c["value"]))
 
     def buy(self, bot_id, user_id, plan_id, idem, code=None, expected=None, now=None):
         """idem کلید یکتای درخواست است (دو بار زدن دکمه = یک خرید). expected قیمتی است که کاربر دیده."""
@@ -351,7 +363,7 @@ class Platform(core.Store):
             plan = self.plan(int(plan_id))
             if not plan or plan["id"] not in [p["id"] for p in self.sellable_plans()]:
                 raise core.UserError("این پلن فروخته نمی‌شود.")
-            price = self.quote(bot_id, plan, code)
+            price = self.quote(bot_id, plan, code, user_id, now)
             if expected is not None and price != expected:
                 raise core.UserError("قیمت تغییر کرده؛ دوباره پلن‌ها را باز کن.")
             if self.balance(bot_id, user_id) < price:
@@ -367,29 +379,47 @@ class Platform(core.Store):
                 "INSERT INTO purchases (bot_id, user_id, plan_id, price, discount_code, sub_id, idem, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)", (bot_id, user_id, plan["id"], price, code, sub, idem, now)).lastrowid
             if code:
-                self.db.execute("UPDATE discounts SET uses = uses + 1 WHERE code = ?", (code,))
+                self._use_code(code, bot_id, user_id, self.price_for(bot_id, plan) - price, now, pid)
             ref = f"purchase:{pid}"
             self.post(bot_id, user_id, "wallet", -price, "purchase", ref, f"{ref}:wallet")
-            self._share(bot_id, user_id, plan, price, ref)
+            self._share(bot_id, user_id, plan, price, ref, pid)
         return pid
 
-    def _share(self, bot_id, user_id, plan, price, ref):
+    def _share(self, bot_id, user_id, plan, price, ref, pid):
         owner_share = 0
         child = self.bot(bot_id) if bot_id else None
         if child:
             owner_share = min(price, self.price_for(bot_id, plan) - plan["price"])
             if owner_share:
                 self.post(bot_id, child["owner_id"], "earnings", owner_share, "markup", ref, f"{ref}:markup")
+        if self.setting("referral_enabled") == "0" or price < int(self.setting("ref_min_purchase")):
+            return
+        allowed = [x.strip() for x in self.setting("ref_plans").split(",") if x.strip()]
+        if allowed and plan["code"] not in allowed:
+            return
+        if self.setting("ref_first_only") == "1" and self.one(
+                "SELECT 1 FROM purchases WHERE bot_id = ? AND user_id = ? AND id != ?", bot_id, user_id, pid):
+            return
         net = max(0, price - owner_share - price * int(self.setting("cost_percent")) // 100)
-        current, visited = user_id, {user_id}
-        for level, percent in enumerate(self._levels(self.setting("ref_levels")), 1):
+        levels, fixed, cap = self._levels(self.setting("ref_levels")), int(self.setting("ref_fixed")), \
+            int(self.setting("ref_max"))
+        current, visited, left = user_id, {user_id}, net
+        for level in range(1, max(1, len(levels)) + 1):
             row = self.one("SELECT referrer_id FROM users WHERE bot_id = ? AND user_id = ?", bot_id, current)
             current = row["referrer_id"] if row else None
             if not current or current in visited:
                 break
             visited.add(current)
-            if net * percent // 100:
-                self.post(bot_id, current, "earnings", net * percent // 100, f"referral{level}", ref, f"{ref}:ref{level}")
+            percent = levels[level - 1] if level <= len(levels) else 0
+            if level == 1:  # درصد اختصاصی نماینده‌ی تأییدشده جای درصد سطح اول را می‌گیرد
+                agent = self.agent(bot_id, current)
+                if agent and agent["status"] == "approved" and agent["percent"] is not None:
+                    percent = agent["percent"]
+            amount = net * percent // 100 + (fixed if level == 1 else 0)
+            amount = min(amount, left, cap or amount)  # مجموع پورسانت‌ها هرگز از خالص بیشتر نمی‌شود
+            if amount > 0:
+                left -= amount
+                self.post(bot_id, current, "earnings", amount, f"referral{level}", ref, f"{ref}:ref{level}")
 
     def refund(self, purchase_id, admin):
         with self.tx():
@@ -398,8 +428,11 @@ class Platform(core.Store):
                 raise core.UserError("خرید قابل بازپرداختی با این شماره نیست.")
             self.db.execute("UPDATE purchases SET status = 'refunded', refunded_by = ?, refunded_at = ? WHERE id = ?",
                             (admin, int(time.time()), purchase_id))
-            if row["discount_code"]:
-                self.db.execute("UPDATE discounts SET uses = MAX(uses - 1, 0) WHERE code = ?", (row["discount_code"],))
+            if row["discount_code"] and not self.db.execute(
+                    "UPDATE code_uses SET status = 'returned' WHERE purchase_id = ? AND status = 'used'",
+                    (purchase_id,)).rowcount:  # خرید پیش از نسخه‌ی ۶
+                self.db.execute("UPDATE codes SET legacy_uses = MAX(legacy_uses - 1, 0) WHERE code = ?",
+                                (row["discount_code"],))
             self.db.execute("UPDATE subscriptions SET status = 'refunded' WHERE id = ?", (row["sub_id"],))
             for e in self.q("SELECT * FROM ledger WHERE ref = ?", f"purchase:{purchase_id}"):
                 self.post(e["bot_id"], e["user_id"], e["account"], -e["amount"], "refund", e["ref"], f"refund:{e['id']}",
@@ -407,12 +440,197 @@ class Platform(core.Store):
             self.audit(admin, "refund", purchase_id)
         return row
 
+    # ---------- کد تخفیف و هدیه ----------
+    def code(self, code):
+        return self.one("SELECT * FROM codes WHERE code = ? AND deleted = 0", code)
+
+    def code_used(self, code, bot_id=None, user_id=None):
+        sql, args = "SELECT COUNT(*) c FROM code_uses WHERE code = ? AND status = 'used'", [code]
+        if user_id is not None:
+            sql, args = sql + " AND bot_id = ? AND user_id = ?", args + [bot_id, user_id]
+        return self.one(sql, *args)["c"]
+
+    def create_code(self, code, kind, value, max_uses, actor, per_user=1, agent=None):
+        if not CODE_RE.fullmatch(code):
+            raise core.UserError("کد: حروف لاتین، عدد، _ و - (حداکثر ۳۲)")
+        if kind not in CODE_KINDS or not 0 < value <= CODE_KINDS[kind] or not 0 < max_uses <= MAX_AMOUNT:
+            raise core.UserError("مقدار یا تعداد استفاده نامعتبر است.")
+        with self.tx():
+            if self.one("SELECT 1 FROM codes WHERE code = ?", code):
+                raise core.UserError("این کد قبلاً ساخته شده است.")
+            self.db.execute(
+                "INSERT INTO codes (code, kind, value, max_uses, per_user, agent_bot, agent_user, created_by, "
+                "created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (code, kind, value, max_uses, per_user, *(agent or (None, None)), actor, int(time.time())))
+            self.audit(actor, "code_new", f"{code} {kind}={value} x{max_uses}")
+
+    def set_code(self, code, field, value, actor):
+        row = self.code(code)
+        if not row or field not in CODE_FIELDS:
+            raise core.UserError("کد پیدا نشد.")
+        if value is None and field in ("value", "max_uses", "active"):
+            raise core.UserError("این فیلد مقدار لازم دارد.")
+        if field in ("name", "plans", "bots"):
+            value = (value or "").replace(" ", "" if field != "name" else " ")[:200] or None
+        elif value is not None:
+            value = int(value)
+            top = CODE_KINDS[row["kind"]] if field == "value" else 2 ** 40
+            if not (1 if field in ("value", "max_uses", "per_user") else 0) <= value <= top:
+                raise core.UserError("عدد نامعتبر")
+        if field == "campaign_id" and value is not None and not self.campaign(value):
+            raise core.UserError("کمپین پیدا نشد.")
+        self.db.execute(f"UPDATE codes SET {field} = ? WHERE code = ?", (value, code))
+        self.audit(actor, "code_set", f"{code} {field}={value}")
+
+    def delete_code(self, code, actor):
+        """حذف منطقی؛ سابقه‌ی استفاده می‌ماند."""
+        if not self.db.execute("UPDATE codes SET deleted = 1, active = 0 WHERE code = ? AND deleted = 0",
+                               (code,)).rowcount:
+            raise core.UserError("کد پیدا نشد.")
+        self.audit(actor, "code_deleted", code)
+
+    def check_code(self, code, bot_id, user_id=None, now=None):
+        now = int(now or time.time())
+        c = self.code(code)
+        campaign = self.campaign(c["campaign_id"]) if c and c["campaign_id"] else None
+        if (not c or not c["active"] or (c["starts_at"] and now < c["starts_at"])
+                or (c["ends_at"] and now >= c["ends_at"])
+                or (campaign and not (campaign["active"] and campaign["starts_at"] <= now < campaign["ends_at"]))
+                or (c["bots"] and str(bot_id) not in c["bots"].split(","))
+                or c["legacy_uses"] + self.code_used(code) >= c["max_uses"]):
+            raise core.UserError("کد تخفیف یا هدیه نامعتبر یا تمام شده است.")
+        if user_id is not None and c["per_user"] and self.code_used(code, bot_id, user_id) >= c["per_user"]:
+            raise core.UserError("سقف استفاده‌ی تو از این کد پر شده است.")
+        return c
+
+    def _use_code(self, code, bot_id, user_id, benefit, now, purchase_id=None):
+        return self.db.execute(
+            "INSERT INTO code_uses (code, bot_id, user_id, purchase_id, benefit, created_at) VALUES (?,?,?,?,?,?)",
+            (code, bot_id, user_id, purchase_id, benefit, now)).lastrowid
+
+    def redeem(self, bot_id, user_id, code, now=None):
+        """کد هدیه (اعتبار، حجم، روز). بررسی و ثبت در یک تراکنش است تا هم‌زمانی دو بار مصرف نکند."""
+        now = int(now or time.time())
+        with self.tx():
+            c = self.check_code(code, bot_id, user_id, now)
+            if c["kind"] in DISCOUNT_KINDS:
+                raise core.UserError("این کد تخفیف خرید است؛ هنگام خرید پلن وارد کن.")
+            if c["kind"] != "credit":
+                subs = [s for s in self.active_subs(bot_id, user_id, now)
+                        if not c["plans"] or self.plan(s["plan_id"])["code"] in c["plans"].split(",")]
+                if not subs:
+                    raise core.UserError("برای این هدیه اشتراک فعال (از پلن مجاز) لازم است.")
+            use = self._use_code(code, bot_id, user_id, c["value"], now)
+            if c["kind"] == "credit":
+                self.post(bot_id, user_id, "wallet", c["value"], "gift", f"code:{code}", f"gift:{use}", note=code)
+            elif c["kind"] == "volume":
+                self.db.execute("UPDATE subscriptions SET volume_bytes = volume_bytes + ? WHERE id = ?",
+                                (c["value"] * 1024 ** 3, subs[0]["id"]))
+            else:
+                self.db.execute("UPDATE subscriptions SET expires_at = expires_at + ? WHERE id = ?",
+                                (c["value"] * DAY, subs[0]["id"]))
+        return c
+
+    # ---------- کمپین ----------
+    def campaign(self, campaign_id):
+        return self.one("SELECT * FROM campaigns WHERE id = ?", campaign_id)
+
+    def add_campaign(self, name, days, actor, delay_days=0, now=None):
+        name = name.strip()[:100]
+        if not name or not 0 < days <= 3650 or not 0 <= delay_days <= 3650:
+            raise core.UserError("نام، مدت (۱ تا ۳۶۵۰ روز) و تأخیر شروع را درست بده.")
+        now = int(now or time.time())
+        start = now + delay_days * DAY
+        cid = self.db.execute("INSERT INTO campaigns (name, starts_at, ends_at, created_by, created_at) "
+                              "VALUES (?,?,?,?,?)", (name, start, start + days * DAY, actor, now)).lastrowid
+        self.audit(actor, "campaign", f"{cid} {name}")
+        return cid
+
+    def set_campaign(self, campaign_id, active, actor):
+        self.db.execute("UPDATE campaigns SET active = ? WHERE id = ?", (int(active), campaign_id))
+        self.audit(actor, "campaign", f"{campaign_id} active={int(active)}")
+
+    def campaign_report(self, campaign_id):
+        """استفاده‌های برگشت‌نخورده: تعداد، کاربران، خرید، فروش خالص و تخفیف داده‌شده، اعتبار هدیه."""
+        return self.one(
+            "SELECT COUNT(*) uses, COUNT(DISTINCT u.bot_id || ':' || u.user_id) users, COUNT(p.id) purchases, "
+            "COALESCE(SUM(p.price),0) sales, "
+            "COALESCE(SUM(CASE WHEN c.kind IN ('percent','amount') THEN u.benefit END),0) discount, "
+            "COALESCE(SUM(CASE WHEN c.kind = 'credit' THEN u.benefit END),0) credit "
+            "FROM code_uses u JOIN codes c ON c.code = u.code LEFT JOIN purchases p ON p.id = u.purchase_id "
+            "WHERE c.campaign_id = ? AND u.status = 'used'", campaign_id)
+
+    # ---------- دعوت و نمایندگی ----------
+    def held(self, bot_id, user_id, now=None):
+        """پورسانتی که هنوز در دوره‌ی انتظار است (بازپرداخت‌شده‌ها حساب نمی‌شوند)."""
+        days = int(self.setting("ref_hold_days"))
+        if not days:
+            return 0
+        return self.one(
+            "SELECT COALESCE(SUM(l.amount),0) s FROM ledger l WHERE l.bot_id = ? AND l.user_id = ? "
+            "AND l.account = 'earnings' AND l.kind LIKE 'referral%' AND l.created_at > ? "
+            "AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.idem = 'refund:' || l.id)",
+            bot_id, user_id, int(now or time.time()) - days * DAY)["s"]
+
+    def withdrawable(self, bot_id, user_id, now=None):
+        return max(0, self.balance(bot_id, user_id, "earnings") - self.held(bot_id, user_id, now))
+
+    def referral_stats(self, bot_id, user_id, since=0):
+        mine = "SELECT user_id FROM users WHERE bot_id = ? AND referrer_id = ?"
+        sales = self.one(f"SELECT COUNT(*) c, COUNT(DISTINCT user_id) u, COALESCE(SUM(price),0) s FROM purchases "
+                         f"WHERE bot_id = ? AND status = 'paid' AND created_at >= ? AND user_id IN ({mine})",
+                         bot_id, since, bot_id, user_id)
+        total = lambda sql: self.one("SELECT COALESCE(SUM(amount),0) s FROM ledger WHERE bot_id = ? AND user_id = ? "
+                                     "AND account = 'earnings' AND created_at >= ? AND " + sql,
+                                     bot_id, user_id, since)["s"]
+        return {
+            "invited": self.one(f"SELECT COUNT(*) c FROM users WHERE bot_id = ? AND referrer_id = ? "
+                                "AND created_at >= ?", bot_id, user_id, since)["c"],
+            "buyers": sales["u"], "purchases": sales["c"], "sales": sales["s"],
+            "commission": total("(kind LIKE 'referral%' OR (kind = 'refund' AND related_id IN "
+                                "(SELECT id FROM ledger WHERE kind LIKE 'referral%')))"),
+            "paid": self.one("SELECT COALESCE(SUM(amount),0) s FROM withdrawals WHERE bot_id = ? AND user_id = ? "
+                             "AND status = 'paid' AND created_at >= ?", bot_id, user_id, since)["s"],
+        }
+
+    def agent(self, bot_id, user_id):
+        return self.one("SELECT * FROM agents WHERE bot_id = ? AND user_id = ?", bot_id, user_id)
+
+    def request_agency(self, bot_id, user_id, message=""):
+        with self.tx():
+            row = self.agent(bot_id, user_id)
+            if row and row["status"] != "rejected":
+                raise core.UserError("درخواست یا نمایندگی تو قبلاً ثبت شده است.")
+            self.db.execute("DELETE FROM agents WHERE bot_id = ? AND user_id = ?", (bot_id, user_id))
+            self.db.execute("INSERT INTO agents (bot_id, user_id, message, requested_at) VALUES (?,?,?,?)",
+                            (bot_id, user_id, message.strip()[:300], int(time.time())))
+
+    def set_agent(self, bot_id, user_id, status, actor):
+        with self.tx():
+            row = self.agent(bot_id, user_id)
+            if not row or row["status"] not in AGENT_STATUS.get(status, ()):
+                raise core.UserError("این تغییر برای وضعیت فعلی ممکن نیست.")
+            self.db.execute("UPDATE agents SET status = ?, decided_by = ?, decided_at = ? WHERE bot_id = ? "
+                            "AND user_id = ?", (status, actor, int(time.time()), bot_id, user_id))
+            if status in ("suspended", "revoked"):  # کدهای اختصاصی هم از کار می‌افتند
+                self.db.execute("UPDATE codes SET active = 0 WHERE agent_bot = ? AND agent_user = ?",
+                                (bot_id, user_id))
+            self.audit(actor, "agent", f"{bot_id}:{user_id}={status}")
+
+    def set_agent_percent(self, bot_id, user_id, percent, actor):
+        if percent is not None and not 0 <= percent <= 100:
+            raise core.UserError("درصد بین ۰ و ۱۰۰")
+        if not self.db.execute("UPDATE agents SET percent = ? WHERE bot_id = ? AND user_id = ?",
+                               (percent, bot_id, user_id)).rowcount:
+            raise core.UserError("نماینده پیدا نشد.")
+        self.audit(actor, "agent_percent", f"{bot_id}:{user_id}={percent}")
+
     # ---------- برداشت ----------
     def request_withdrawal(self, bot_id, user_id, amount, destination):
         with self.tx():
             if not 0 < amount <= MAX_AMOUNT or amount < int(self.setting("min_withdraw")):
                 raise core.UserError("مبلغ کمتر از حداقل برداشت است.")
-            if amount > self.balance(bot_id, user_id, "earnings"):
+            if amount > self.withdrawable(bot_id, user_id):
                 raise core.UserError("درآمد قابل برداشت کافی نیست.")
             wid = self.db.execute(
                 "INSERT INTO withdrawals (bot_id, user_id, amount, destination, created_at) VALUES (?,?,?,?,?)",

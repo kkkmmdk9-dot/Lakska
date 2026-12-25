@@ -13,7 +13,7 @@ PAGE = 8
 DAY = 86400
 show, date = users.show, users.date
 KINDS = {"topup": "افزایش کیف پول", "purchase": "خرید اشتراک", "refund": "بازپرداخت", "adjust": "اصلاح حساب",
-         "markup": "درآمد فروش ربات", "withdraw": "برداشت", "withdraw_rejected": "برگشت برداشت"}
+         "markup": "درآمد فروش ربات", "gift": "کد هدیه", "withdraw": "برداشت", "withdraw_rejected": "برگشت برداشت"}
 STATUS = {"pending": "در انتظار", "approved": "تأیید شد", "rejected": "رد شد", "cancelled": "لغو شد",
           "paid": "پرداخت شد", "refunded": "بازپرداخت شد", "active": "فعال"}
 # مجوز لازم هر صفحه‌ی مدیر
@@ -66,7 +66,7 @@ def confirm_view(bot_id, uid, plan_id, code=None):
     plan = b.STORE.plan(plan_id)
     if not plan or plan_id not in [p["id"] for p in b.STORE.sellable_plans()]:
         raise core.UserError("این پلن فروخته نمی‌شود.")
-    price = b.STORE.quote(bot_id, plan, code)
+    price = b.STORE.quote(bot_id, plan, code, uid)
     lines = [f"🛒 {plan['title']}", plan["description"] or "",
              f"{core.human_bytes(plan['volume_bytes'])} · {plan['days']} روز",
              f"قیمت: {b.money(price)}" + (f" (کد {code})" if code else ""),
@@ -108,7 +108,7 @@ def wallet_view(bot_id, uid):
     buttons = [[Btn("➕ ثبت واریز", callback_data="w:top")]] if info else []
     buttons += [[Btn("🧾 تراکنش‌ها", callback_data="w:tx:0"), Btn("💳 واریزهای من", callback_data="w:pays")],
                 [Btn("📦 اشتراک‌های من", callback_data="w:subs"), Btn("🛒 پلن‌ها", callback_data="plans")],
-                [Btn("🏧 برداشت درآمد", callback_data="w:wd")]]
+                [Btn("🏧 برداشت درآمد", callback_data="w:wd"), Btn("🎁 کد هدیه", callback_data="g:gift")]]
     return "\n".join(lines), buttons
 
 
@@ -150,7 +150,7 @@ async def on_wallet(update, ctx):
             return await q.answer("افزایش موجودی هنوز فعال نیست.", show_alert=True)
         return await ask(update, ctx, ("top",), "مبلغ واریزشده را بفرست (عدد).", "w:home")
     if action == "wd":
-        earned = b.STORE.balance(bot_id, uid, "earnings")
+        earned = b.STORE.withdrawable(bot_id, uid)
         if earned <= 0 or earned < int(b.STORE.setting("min_withdraw")):
             rows = b.STORE.q("SELECT * FROM withdrawals WHERE bot_id = ? AND user_id = ? ORDER BY id DESC LIMIT 5",
                              bot_id, uid)
@@ -475,7 +475,7 @@ async def on_input(update, ctx, state):
             await b.submit_topup(update, bot_id, uid, state[1], text)
         elif kind == "wd":
             amount = number(text)
-            if not 0 < amount <= b.STORE.balance(bot_id, uid, "earnings"):
+            if not 0 < amount <= b.STORE.withdrawable(bot_id, uid):
                 raise core.UserError("مبلغ نامعتبر یا بیشتر از درآمد است.")
             ctx.user_data["ask"] = ("dest", amount)
             await update.message.reply_text("شماره کارت مقصد را بفرست.")

@@ -115,7 +115,31 @@ V5 = "".join(f"ALTER TABLE {t} ADD COLUMN {c};\n" for t, c in (
     ("plans", "description TEXT"), ("plans", "sort INTEGER NOT NULL DEFAULT 0"),
     ("plans", "deleted INTEGER NOT NULL DEFAULT 0")))
 
-MIGRATIONS = [V1, V2, V3, V4, V5]
+# سیستم رشد: فقط جدول تازه. کدهای قبلی به codes کپی می‌شوند و جدول discounts دست‌نخورده می‌ماند،
+# تا کد نسخه‌ی قبل هرگز کدهای نوع تازه (مثلاً اعتبار هدیه) را تخفیف درصدی نخواند.
+V6 = """
+CREATE TABLE campaigns (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, starts_at INTEGER NOT NULL,
+  ends_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_by INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE codes (code TEXT PRIMARY KEY, name TEXT, kind TEXT NOT NULL
+  CHECK (kind IN ('percent','amount','credit','volume','days')), value INTEGER NOT NULL, max_uses INTEGER NOT NULL,
+  legacy_uses INTEGER NOT NULL DEFAULT 0, per_user INTEGER, starts_at INTEGER, ends_at INTEGER, min_amount INTEGER,
+  plans TEXT, bots TEXT, active INTEGER NOT NULL DEFAULT 1, deleted INTEGER NOT NULL DEFAULT 0, campaign_id INTEGER,
+  agent_bot INTEGER, agent_user INTEGER, created_by INTEGER, created_at INTEGER);
+INSERT INTO codes (code, kind, value, max_uses, legacy_uses) SELECT code, 'percent', percent, max_uses, uses FROM discounts;
+CREATE TABLE code_uses (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, bot_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL, purchase_id INTEGER, benefit INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'used',
+  created_at INTEGER NOT NULL);
+CREATE INDEX code_uses_code ON code_uses (code, status);
+CREATE TABLE agents (bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  percent INTEGER, message TEXT, requested_at INTEGER NOT NULL, decided_by INTEGER, decided_at INTEGER,
+  PRIMARY KEY (bot_id, user_id));
+""" + "".join(
+    f"CREATE TRIGGER {t}_tenant_insert BEFORE INSERT ON {t} WHEN NEW.bot_id != 0 AND NOT EXISTS "
+    "(SELECT 1 FROM bots WHERE id = NEW.bot_id) BEGIN SELECT RAISE(ABORT, 'unknown tenant'); END;\n"
+    f"CREATE TRIGGER {t}_tenant_update BEFORE UPDATE OF bot_id ON {t} WHEN NEW.bot_id != OLD.bot_id "
+    "BEGIN SELECT RAISE(ABORT, 'tenant is immutable'); END;\n" for t in ("code_uses", "agents"))
+
+MIGRATIONS = [V1, V2, V3, V4, V5, V6]
 
 
 def _has_data(db):
