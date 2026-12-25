@@ -248,7 +248,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(s.claim_download("h", True)[1], None)
         self.assertEqual(s.remaining(1, "d", 100), 95)
         self.assertEqual((s.get_link("h")["bot_id"], s.get_link("h")["chat_id"]), (0, None))
-        self.assertTrue(os.path.exists(path + ".before-v6"))
+        self.assertTrue(os.path.exists(path + ".before-v7"))
         platform.Platform(path)  # اجرای دوباره بی‌اثر است
 
     def test_backup_restores_money_and_keeps_n(self):
@@ -296,11 +296,11 @@ class Migration(unittest.TestCase):
     def test_v1_with_money_but_no_links_is_backed_up_then_upgraded(self):
         path = v1_database()
         s = platform.Platform(path)
-        self.assertEqual((version(path), s.balance(0, 5)), (6, 700))
-        self.assertEqual(version(path + ".before-v6"), 1)
-        os.remove(path + ".before-v6")
+        self.assertEqual((version(path), s.balance(0, 5)), (7, 700))
+        self.assertEqual(version(path + ".before-v7"), 1)
+        os.remove(path + ".before-v7")
         platform.Platform(path)  # اجرای دوباره: نه Migration، نه پشتیبان تازه
-        self.assertFalse(os.path.exists(path + ".before-v6"))
+        self.assertFalse(os.path.exists(path + ".before-v7"))
 
     def test_failed_backup_or_migration_changes_nothing(self):
         path = v1_database()
@@ -325,7 +325,7 @@ class Migration(unittest.TestCase):
         old.seen(0, 5)
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v6")), (6, 2))
+        self.assertEqual((version(path), version(path + ".before-v7")), (7, 2))
         self.assertEqual((s.user(0, 5)["notify"], s.permissions(5)), (1, set()))
         s.seen(0, 6)  # همان INSERT نسخه‌ی قبل، برای بازگشت
 
@@ -733,7 +733,8 @@ class BotFlow(unittest.IsolatedAsyncioTestCase):
     async def test_admin_works_while_bot_is_closed(self):
         self.s.set_setting("open_public", "0")
         self.s.set_role(50, "support", 1)
-        self.assertIn("finduser", await self.say(self.mother, 50, "/admin"))
+        self.assertIn("پنل مدیریت", await self.say(self.mother, 50, "/admin"))
+        self.assertIn("finduser", (await self.press(self.mother, 50, "p:help"))[0])
         self.assertIn("باز نیست", await self.say(self.mother, 5, "/account"))
 
     async def test_settings_commands_are_owner_only_and_logged(self):
@@ -777,7 +778,7 @@ class Finance(unittest.TestCase):
                        "VALUES (0, 5, 'wallet', 700, 'topup', 't', 't', 1)")
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v6"), s.balance(0, 5)), (6, 4, 700))
+        self.assertEqual((version(path), version(path + ".before-v7"), s.balance(0, 5)), (7, 4, 700))
         s.db.execute("INSERT INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
                      "VALUES (0, 5, 'wallet', 1, 'topup', 'u', 'u', 1)")  # INSERT نسخه‌ی قبل، برای بازگشت
         s.add_plan("x", "x")
@@ -968,7 +969,7 @@ class Growth(unittest.TestCase):
         old.db.execute("INSERT INTO discounts VALUES ('OLD', 25, 3, 2)")
         old.db.close()
         s = platform.Platform(path)
-        self.assertEqual((version(path), version(path + ".before-v6")), (6, 5))
+        self.assertEqual((version(path), version(path + ".before-v7")), (7, 5))
         self.assertEqual(s.quote(0, {"id": 0, "code": "x", "price": 100}, "OLD"), 75)
         self.assertEqual(s.one("SELECT uses FROM discounts")["uses"], 2)
 
@@ -1138,6 +1139,114 @@ class GrowthFlow(BotFlow):
         self.assertEqual(self.s.agent(0, 5)["status"], "pending")
         self.s.set_agent(0, 5, "approved", 1)
         self.assertNotIn("پنل", (await self.press(child, 5, "g:agency"))[0])
+
+
+class PanelStore(unittest.TestCase):
+    def setUp(self):
+        self.s = fresh()
+        self.pid = plan(self.s)
+        self.big = plan(self.s, "20g", 2000)
+        for uid in (1, 2, 3):
+            self.s.seen(0, uid, None)
+
+    def test_user_filters(self):
+        s = self.s
+        fund(s, 0, 1, 1000)
+        s.buy(0, 1, self.pid, "k")
+        s.db.execute("UPDATE subscriptions SET expires_at = 1")
+        s.finish_job(s.new_job(0, 2, "d"), "done", 50)
+        s.request_topup(0, 3, 10, "x")
+        ids = lambda kind: sorted(r["user_id"] for r in s.list_users(kind)[0])
+        self.assertEqual((ids("expired"), ids("heavy"), ids("pending")), ([1], [2], [3]))
+        self.assertEqual(ids("nosubs"), [1, 2, 3])
+        for kind in ("all", "active", "new", "subs", "blocked"):
+            s.list_users(kind)
+
+    def test_quota_and_plan_change_move_no_money(self):
+        s = self.s
+        fund(s, 0, 1, 1000)
+        s.buy(0, 1, self.pid, "k")
+        sub = s.active_subs(0, 1)[0]
+        s.add_quota(sub["id"], 3, 9)
+        self.assertEqual(s.active_subs(0, 1)[0]["volume_bytes"], sub["volume_bytes"] + 3 * 1024 ** 3)
+        s.add_quota(sub["id"], -10000, 9)
+        self.assertEqual(s.active_subs(0, 1)[0]["volume_bytes"], 0)
+        s.change_plan(sub["id"], self.big, 9)
+        after = s.active_subs(0, 1)[0]
+        self.assertEqual((after["plan_id"], after["expires_at"], s.balance(0, 1)), (self.big, sub["expires_at"], 0))
+        with self.assertRaises(core.UserError):
+            s.add_quota(999, 1, 9)
+
+    def test_expenses(self):
+        eid = self.s.add_expense("server", 100, 9)
+        with self.assertRaises(core.UserError):
+            self.s.add_expense("", 1, 9)
+        self.s.delete_expense(eid, 9)
+        with self.assertRaises(core.UserError):
+            self.s.delete_expense(eid, 9)
+
+
+class PanelFlow(BotFlow):
+    async def put(self, uid, button, text):
+        await self.press(self.mother, uid, button)
+        return await self.say(self.mother, uid, text)
+
+    async def test_every_screen_and_input(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        await self.say(self.mother, 5, "/start")
+        pid = plan(self.s)
+        fund(self.s, 0, 5, 1000)
+        self.s.buy(0, 5, pid, "k")
+        self.s.finish_job(self.s.new_job(0, 5, "d"), "done", 10)
+        sid = self.s.active_subs(0, 5)[0]["id"]
+        self.assertIn("500", await self.put(1, "p:exadd", "500 سرور"))
+        await self.put(1, "p:chadd", "-1001234 1")
+        self.assertTrue(self.s.is_granted(1234, 1) or self.s.is_granted(-1001234, 1))
+        await self.put(1, "p:sv:min_withdraw", "50")
+        self.assertEqual(self.s.setting("min_withdraw"), "50")
+        self.assertIn("پیام مدیریت", await self.put(1, "p:msg:0:5", "سلام"))
+        await self.put(1, "p:note:0:5", "مهم")
+        self.assertEqual(self.s.user(0, 5)["note"], "مهم")
+        self.assertIn("نتیجه: 1", await self.put(1, "p:find", "5"))
+        self.assertIn("#1", await self.put(1, "p:job", "1"))
+        await self.put(1, f"p:q:{sid}", "2")
+        self.assertIn("p:bany:1:1", (await self.press(self.mother, 1, "p:ban:1:1"))[1])
+        await self.press(self.mother, 1, "p:bany:1:1")
+        self.assertNotIn(1, bots.CHILDREN)
+        await self.press(self.mother, 1, "p:bany:1:0")
+        self.assertIn(1, bots.CHILDREN)
+
+        # همه‌ی صفحه‌های قابل‌رسیدن باید پاسخ بدهند
+        changing = ("p:bany:", "p:chdely:", "p:exdely:", "p:bky", "p:cpy:", "fin:", "gr:", "adm:blk", "adm:rd",
+                    "adm:clean", "adm:del", "adm:role", "adm:perm", "w:", "pay:", "plans")
+        menu = [d for row in bots.admin_home(1)[1].inline_keyboard for d in [x.callback_data for x in row]]
+        seen, queue = set(), menu + [f"fin:s:{sid}"]
+        while queue:
+            data = queue.pop()
+            if data in seen or (data.startswith(changing) and data != f"fin:s:{sid}" and data != "adm:rd"):
+                continue
+            seen.add(data)
+            text, more = await self.press(self.mother, 1, data)
+            self.assertTrue(text, data)
+            self.assertNotIn("❌", text, data)
+            self.assertTrue(all(len(d.encode()) <= 64 for d in more), data)
+            queue += more
+        self.assertTrue({"p:dash", "p:rep:fin:365", "p:rep:tech:1", "p:cpl:%d" % sid, "p:slog"} <= seen)
+        await self.press(self.mother, 1, "p:exdely:1")
+        await self.press(self.mother, 1, "p:bky")
+
+    async def test_permissions_and_tenant(self):
+        await self.say(self.mother, 100, f"/newbot {CHILD_TOKEN}")
+        child = bots.CHILDREN[1]
+        await self.say(self.mother, 50, "/start")
+        self.s.set_role(50, "support", 1)
+        for data in ("p:dash", "p:bany:1:1", "p:set:0", "p:rep:fin:30", "p:exadd", "p:bky", "p:msg:0:5", "p:q:1"):
+            self.assertIn("مجوز", (await self.press(self.mother, 50, data))[0], data)
+        for application, uid in ((self.mother, 5), (child, 1), (child, 50)):
+            self.assertEqual((await self.press(application, uid, "p:bany:1:1"))[0], "")
+        self.assertEqual(self.s.bot(1)["banned"], 0)
+        self.s.set_role(50, "admin", 1)
+        self.assertNotIn("p:set:0", [x.callback_data for row in bots.admin_home(50)[1].inline_keyboard for x in row])
 
 
 class Engine(BotFlow):
@@ -1352,6 +1461,7 @@ for _name in [n for n in vars(BotFlow) if n.startswith("test_")]:
     setattr(Engine, _name, None)
     setattr(FinanceFlow, _name, None)
     setattr(GrowthFlow, _name, None)
+    setattr(PanelFlow, _name, None)
 
 
 if __name__ == "__main__":

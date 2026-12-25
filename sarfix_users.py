@@ -11,7 +11,8 @@ import sarfix_downloads as dl
 import sarfix_roles as roles
 
 PAGE = 8
-FILTERS = {"all": "همه", "new": "جدید", "subs": "اشتراک‌دار", "blocked": "مسدود"}
+FILTERS = {"all": "همه", "active": "فعال", "new": "جدید", "subs": "اشتراک‌دار", "nosubs": "بی‌اشتراک",
+           "expired": "منقضی", "blocked": "مسدود", "heavy": "پرمصرف", "pending": "پرداخت معوق"}
 
 
 def date(ts):
@@ -90,8 +91,8 @@ def user_button(u):
 
 def users_view(kind, page):
     rows, total = b.STORE.list_users(kind, page, PAGE)
-    buttons = [[Btn(("• " if k == kind else "") + title, callback_data=f"adm:users:{k}:0")
-                for k, title in FILTERS.items()]]
+    tabs = [Btn(("• " if k == kind else "") + title, callback_data=f"adm:users:{k}:0") for k, title in FILTERS.items()]
+    buttons = [tabs[i:i + 3] for i in range(0, len(tabs), 3)] + [[Btn("🔎 جستجو", callback_data="p:find")]]
     buttons += [[user_button(u)] for u in rows]
     nav = []
     if page > 0:
@@ -100,7 +101,7 @@ def users_view(kind, page):
         nav.append(Btn("بعدی ▶️", callback_data=f"adm:users:{kind}:{page + 1}"))
     buttons += ([nav] if nav else []) + [[Btn("↩️ بازگشت", callback_data="adm:home")]]
     return (f"👥 کاربران ({FILTERS[kind]}): {total}\nصفحه {page + 1} از {max(1, -(-total // PAGE))}\n"
-            "جستجو: /finduser شناسه‌یا@نام", buttons)
+            "", buttons)
 
 
 def profile_view(actor, bot_id, uid):
@@ -122,9 +123,18 @@ def profile_view(actor, bot_id, uid):
     lines += [f"اشتراک: {s['title']} تا {date(s['expires_at'])}" for s in b.STORE.active_subs(bot_id, uid)]
     if u["note"]:
         lines.append(f"یادداشت: {u['note']}")
+    key = f"{bot_id}:{uid}"
+    buttons = [[Btn("📥 دانلودها", callback_data=f"p:ud:{key}:0"), Btn("📜 فعالیت‌ها", callback_data=f"p:act:{key}")]]
+    extra = []
     if b.can(actor, "users.note"):
-        lines.append(f"ثبت یادداشت: /note {bot_id} {uid} متن")
-    buttons = []
+        extra.append(Btn("📝 یادداشت", callback_data=f"p:note:{key}"))
+    if b.can(actor, "broadcast.send"):
+        extra.append(Btn("✉️ پیام", callback_data=f"p:msg:{key}"))
+    if b.can(actor, "finance.view"):
+        extra.append(Btn("🧾 تراکنش‌ها", callback_data=f"fin:ux:{key}:0"))
+    if u["referrer_id"]:
+        extra.append(Btn("👤 معرف", callback_data=f"adm:u:{bot_id}:{u['referrer_id']}"))
+    buttons += [extra[i:i + 2] for i in range(0, len(extra), 2)]
     if b.can(actor, "users.block") and uid != b.rs.OWNER_ID:
         buttons.append([Btn("رفع مسدودی" if blocked else "مسدود کردن در همه‌ی ربات‌ها",
                             callback_data=f"adm:blk:{bot_id}:{uid}:{int(not blocked)}")])

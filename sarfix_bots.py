@@ -255,6 +255,9 @@ async def on_link(update, ctx):
     info = core.parse_link(msg.text)
     ask = ctx.user_data.pop("ask", None)
     if ask and not info:
+        if ask[0].startswith("p_"):
+            import sarfix_panel as panel
+            return await panel.on_input(update, ctx, ask)
         if ask[0].startswith("g_"):
             import sarfix_growth as growth
             return await growth.on_input(update, ctx, ask)
@@ -422,36 +425,13 @@ ADMIN_HELP = (
 
 
 def admin_home(uid):
-    """متن و دکمه‌های صفحه‌ی مدیریت؛ فقط چیزهایی که این مدیر مجوزش را دارد."""
-    one = lambda sql: STORE.one(sql)[0]
-    lines = []
+    """متن و دکمه‌های منوی مدیریت؛ فقط چیزهایی که این مدیر مجوزش را دارد."""
+    import sarfix_panel as panel
+    lines = ["🛠 پنل مدیریت SARFIX"]
     if can(uid, "reports.view"):
-        users = one("SELECT COUNT(DISTINCT user_id) FROM users")
-        bots = one("SELECT COUNT(*) FROM bots")
-        done = one("SELECT COUNT(*) FROM jobs WHERE status = 'done'")
-        volume = one("SELECT COALESCE(SUM(bytes),0) FROM jobs")
-        sales = one("SELECT COALESCE(SUM(price),0) FROM purchases WHERE status = 'paid'")
-        lines.append(f"کاربران: {users} · ربات‌ها: {bots}\nدانلود موفق: {done} · مصرف: {core.human_bytes(volume)}\n"
-                     f"فروش: {money(sales)}\nدر صف و در حال دانلود: {STORE.active_jobs()} · فضای آزاد: "
-                     f"{core.human_bytes(shutil.disk_usage(CFG.files_dir).free)}\n")
-    lines += [text for permission, text in ADMIN_HELP if can(uid, permission)]
-    if uid == rs.OWNER_ID:
-        lines.append("/addadmin شناسه\nReaderها: دکمه‌ی «🧩 Readerها» · /readers /addreader /join")
-    buttons = []
-    if can(uid, "finance.view") or can(uid, "plans.manage"):
-        buttons.append([Btn("💳 مالی", callback_data="fin:home")])
-    if any(can(uid, p) for p in ("plans.manage", "agents.manage", "settings.manage", "finance.approve")):
-        buttons.append([Btn("🌱 رشد (کد، دعوت، نماینده)", callback_data="gr:home")])
-    if can(uid, "users.view"):
-        buttons.append([Btn("👥 کاربران", callback_data="adm:users:all:0")])
-    if can(uid, "downloads.manage"):
-        buttons.append([Btn("📥 دانلودها", callback_data="adm:dl:active:0")])
-    if uid == rs.OWNER_ID:
-        buttons.append([Btn("🧩 Readerها", callback_data="adm:rd")])
-        buttons.append([Btn("🛡 مدیران و مجوزها", callback_data="adm:staff")])
-    if can(uid, "audit.view"):
-        buttons.append([Btn("🧾 گزارش عملیات", callback_data="adm:audit:0")])
-    return "\n".join(lines) or "مجوزی برایت فعال نیست.", InlineKeyboardMarkup(buttons)
+        lines.append(f"کاربران: {STORE.one('SELECT COUNT(DISTINCT user_id) FROM users')[0]} · "
+                     f"ربات‌ها: {STORE.one('SELECT COUNT(*) FROM bots')[0]}")
+    return "\n".join(lines), InlineKeyboardMarkup(panel.home_buttons(uid))
 
 
 @need()
@@ -576,13 +556,16 @@ async def allbots(update, ctx):
         for b in STORE.q("SELECT * FROM bots")) or "رباتی نیست.")
 
 
+async def set_ban(actor, bot_id, value):
+    STORE.db.execute("UPDATE bots SET banned = ? WHERE id = ?", (value, bot_id))
+    STORE.audit(actor, "ban", f"{bot_id}={value}")
+    await (stop_child(bot_id) if value else start_child(bot_id))
+
+
 def ban(value):
     @need("bots.manage")
     async def fn(update, ctx):
-        bot_id = int(ctx.args[0])
-        STORE.db.execute("UPDATE bots SET banned = ? WHERE id = ?", (value, bot_id))
-        STORE.audit(update.effective_user.id, "ban", f"{bot_id}={value}")
-        await (stop_child(bot_id) if value else start_child(bot_id))
+        await set_ban(update.effective_user.id, int(ctx.args[0]), value)
         await update.message.reply_text("✅")
     return fn
 
@@ -715,6 +698,7 @@ def add_handlers(application, bot_id):
     import sarfix_downloads as downloads
     import sarfix_finance as finance
     import sarfix_growth as growth
+    import sarfix_panel as panel
     application.bot_data["tenant"] = bot_id
     priv = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     if bot_id == 0:
@@ -743,7 +727,8 @@ def add_handlers(application, bot_id):
         application.add_handler(CommandHandler(name, fn, filters=priv))
     for pattern, fn in ((r"^(buy|pay|code):", finance.on_purchase), (r"^w:", finance.on_wallet),
                         (r"^fin:", finance.on_finance),
-                        (r"^g:", growth.on_user), (r"^gr:", growth.on_admin), (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
+                        (r"^g:", growth.on_user), (r"^gr:", growth.on_admin), (r"^p:", panel.on_panel),
+                        (r"^plans$", plans_cmd), (r"^cancel:", on_cancel_button),
                         (r"^rep:", on_report), (r"^dl:", downloads.on_download), (r"^tog:", toggle_bot),
                         (r"^acc:", users.on_account), (r"^adm:", users.on_admin)):
         application.add_handler(CallbackQueryHandler(fn, pattern=pattern))
