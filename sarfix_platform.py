@@ -12,7 +12,9 @@ import sarfix_settings as conf
 ALL_BOTS = -1
 DAY = 86400
 
-PLAN_FIELDS = {"title", "volume_bytes", "days", "price", "max_downloads", "max_file_bytes", "concurrency", "active"}
+PLAN_FIELDS = {"title", "volume_bytes", "days", "price", "max_downloads", "max_file_bytes", "concurrency", "active",
+               "description", "sort"}
+MAX_AMOUNT = 10 ** 12
 
 class Usage:
     """سهمیه‌ی رزروشده برای یک دانلود؛ دقیقاً یک بار commit یا release شود."""
@@ -217,21 +219,40 @@ class Platform(core.Store):
         return self.one(f"SELECT * FROM plans WHERE {column} = ?", code_or_id)
 
     def add_plan(self, code, title):
+        row = self.plan(code)
+        if row and row["deleted"]:
+            raise core.UserError("این کد متعلق به پلنی حذف‌شده است؛ کد دیگری بده.")
         self.db.execute("INSERT OR IGNORE INTO plans (code, title) VALUES (?, ?)", (code, title))
+
+    def delete_plan(self, code, actor):
+        """حذف منطقی: ردیف می‌ماند تا خریدها و اشتراک‌های قبلی سالم بمانند."""
+        if code == "free" or not self.db.execute(
+                "UPDATE plans SET deleted = 1, active = 0 WHERE code = ? AND deleted = 0", (code,)).rowcount:
+            raise core.UserError("این پلن حذف‌شدنی نیست.")
+        self.audit(actor, "plan_deleted", code)
 
     def set_plan(self, code, field, value):
         """value = None یعنی «بدون مقدار/نامحدود»."""
-        if field not in PLAN_FIELDS or not self.plan(code):
+        row = self.plan(code)
+        if field not in PLAN_FIELDS or not row or row["deleted"]:
             raise core.UserError("پلن یا فیلد ناشناخته")
-        if field != "title" and value is not None:
+        if field in ("title", "description"):
+            value = (value or "").strip()[:200] or None
+            if field == "title" and not value:
+                raise core.UserError("عنوان خالی است.")
+        elif value is None:
+            if field in ("sort", "active", "concurrency"):
+                raise core.UserError("این فیلد مقدار لازم دارد.")
+        else:
             value = int(value)
-            if value < 0 or (field == "concurrency" and value < 1):
+            top = {"price": MAX_AMOUNT, "days": 3650}.get(field, 2 ** 62)
+            if not 0 <= value <= top or (field == "concurrency" and value < 1):
                 raise core.UserError("عدد نامعتبر")
         self.db.execute(f"UPDATE plans SET {field} = ? WHERE code = ?", (value, code))
 
     def sellable_plans(self):
         return self.q("SELECT * FROM plans WHERE active = 1 AND code != 'free' AND price IS NOT NULL "
-                      "AND days IS NOT NULL AND volume_bytes IS NOT NULL ORDER BY volume_bytes")
+                      "AND days IS NOT NULL AND volume_bytes IS NOT NULL AND deleted = 0 ORDER BY sort, volume_bytes")
 
     def price_for(self, bot_id, plan):
         row = self.one("SELECT price FROM bot_prices WHERE bot_id = ? AND plan_id = ?", bot_id, plan["id"])
@@ -242,42 +263,74 @@ class Platform(core.Store):
         plan = self.plan(code)
         if not plan or plan["price"] is None or code == "free":
             raise core.UserError("این پلن هنوز قیمت پایه ندارد.")
+        if price > MAX_AMOUNT:
+            raise core.UserError("قیمت بیش از حد است.")
         if price < plan["price"]:
             raise core.UserError(f"قیمت نباید کمتر از قیمت پایه ({plan['price']}) باشد.")
         self.db.execute("INSERT OR REPLACE INTO bot_prices VALUES (?,?,?)", (bot_id, plan["id"], price))
 
     # ---------- دفترکل و کیف پول ----------
-    def post(self, bot_id, user_id, account, amount, kind, ref, idem):
+    def post(self, bot_id, user_id, account, amount, kind, ref, idem, note=None, actor=None, related_id=None):
         return self.db.execute(
-            "INSERT OR IGNORE INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (bot_id, user_id, account, amount, kind, ref, idem, int(time.time()))).rowcount == 1
+            "INSERT OR IGNORE INTO ledger (bot_id, user_id, account, amount, kind, ref, idem, created_at, "
+            "note, actor, related_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (bot_id, user_id, account, amount, kind, ref, idem, int(time.time()), note, actor,
+             related_id)).rowcount == 1
+
+    def ledger_page(self, bot_id, user_id, page=0, size=8):
+        total = self.one("SELECT COUNT(*) c FROM ledger WHERE bot_id = ? AND user_id = ?", bot_id, user_id)["c"]
+        return self.q("SELECT * FROM ledger WHERE bot_id = ? AND user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                      bot_id, user_id, size, page * size), total
+
+    def adjust(self, bot_id, user_id, amount, reason, actor, idem):
+        """اصلاح دستی کیف پول؛ دلیل اجباری است و موجودی منفی نمی‌شود."""
+        reason = reason.strip()[:200]
+        if not amount or abs(amount) > MAX_AMOUNT or not reason:
+            raise core.UserError("مبلغ غیرصفر و دلیل لازم است.")
+        with self.tx():
+            if not self.user(bot_id, user_id):
+                raise core.UserError("چنین کاربری ثبت نشده است.")
+            if self.balance(bot_id, user_id) + amount < 0:
+                raise core.UserError("موجودی کاربر منفی می‌شود.")
+            if not self.post(bot_id, user_id, "wallet", amount, "adjust", f"adjust:{idem}", f"adjust:{idem}",
+                             note=reason, actor=actor):
+                raise core.UserError("این اصلاح قبلاً ثبت شده است.")
+            self.audit(actor, "adjust", f"{bot_id}:{user_id} {amount:+}")
 
     def balance(self, bot_id, user_id, account="wallet"):
         return self.one("SELECT COALESCE(SUM(amount),0) s FROM ledger WHERE bot_id = ? AND user_id = ? AND account = ?",
                         bot_id, user_id, account)["s"]
 
     def request_topup(self, bot_id, user_id, amount, note=""):
-        if amount <= 0:
+        if not 0 < amount <= MAX_AMOUNT:
             raise core.UserError("مبلغ نامعتبر")
+        note = note.strip()[:200]
+        if note and self.one("SELECT 1 FROM topups WHERE note = ? AND status IN ('pending','approved')", note):
+            raise core.UserError("این کد پیگیری قبلاً ثبت شده است.")
         if self.one("SELECT COUNT(*) c FROM topups WHERE bot_id = ? AND user_id = ? AND status = 'pending'",
                     bot_id, user_id)["c"] >= 3:
             raise core.UserError("چند درخواست در انتظار داری؛ صبر کن بررسی شوند.")
         return self.db.execute("INSERT INTO topups (bot_id, user_id, amount, note, created_at) VALUES (?,?,?,?,?)",
-                               (bot_id, user_id, amount, note[:200], int(time.time()))).lastrowid
+                               (bot_id, user_id, amount, note, int(time.time()))).lastrowid
 
     def decide_topup(self, topup_id, approve, admin):
         with self.tx():
             row = self.one("SELECT * FROM topups WHERE id = ? AND status = 'pending'", topup_id)
             if not row:
                 raise core.UserError("درخواست در انتظاری با این شماره نیست.")
-            self.db.execute("UPDATE topups SET status = ? WHERE id = ?",
-                            ("approved" if approve else "rejected", topup_id))
+            self.db.execute("UPDATE topups SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?",
+                            ("approved" if approve else "rejected", admin, int(time.time()), topup_id))
             if approve:
                 self.post(row["bot_id"], row["user_id"], "wallet", row["amount"], "topup",
-                          f"topup:{topup_id}", f"topup:{topup_id}")
+                          f"topup:{topup_id}", f"topup:{topup_id}", note=row["note"], actor=admin)
             self.audit(admin, "topup", f"{topup_id} approve={approve}")
         return row
+
+    def cancel_topup(self, topup_id, bot_id, user_id):
+        if not self.db.execute("UPDATE topups SET status = 'cancelled', decided_at = ? WHERE id = ? AND bot_id = ? "
+                               "AND user_id = ? AND status = 'pending'",
+                               (int(time.time()), topup_id, bot_id, user_id)).rowcount:
+            raise core.UserError("درخواست در انتظاری با این شماره نیست.")
 
     # ---------- خرید، بازپرداخت ----------
     def quote(self, bot_id, plan, code=None):
@@ -343,17 +396,21 @@ class Platform(core.Store):
             row = self.one("SELECT * FROM purchases WHERE id = ? AND status = 'paid'", purchase_id)
             if not row:
                 raise core.UserError("خرید قابل بازپرداختی با این شماره نیست.")
-            self.db.execute("UPDATE purchases SET status = 'refunded' WHERE id = ?", (purchase_id,))
+            self.db.execute("UPDATE purchases SET status = 'refunded', refunded_by = ?, refunded_at = ? WHERE id = ?",
+                            (admin, int(time.time()), purchase_id))
+            if row["discount_code"]:
+                self.db.execute("UPDATE discounts SET uses = MAX(uses - 1, 0) WHERE code = ?", (row["discount_code"],))
             self.db.execute("UPDATE subscriptions SET status = 'refunded' WHERE id = ?", (row["sub_id"],))
             for e in self.q("SELECT * FROM ledger WHERE ref = ?", f"purchase:{purchase_id}"):
-                self.post(e["bot_id"], e["user_id"], e["account"], -e["amount"], "refund", e["ref"], f"refund:{e['id']}")
+                self.post(e["bot_id"], e["user_id"], e["account"], -e["amount"], "refund", e["ref"], f"refund:{e['id']}",
+                          actor=admin, related_id=e["id"])
             self.audit(admin, "refund", purchase_id)
         return row
 
     # ---------- برداشت ----------
     def request_withdrawal(self, bot_id, user_id, amount, destination):
         with self.tx():
-            if amount <= 0 or amount < int(self.setting("min_withdraw")):
+            if not 0 < amount <= MAX_AMOUNT or amount < int(self.setting("min_withdraw")):
                 raise core.UserError("مبلغ کمتر از حداقل برداشت است.")
             if amount > self.balance(bot_id, user_id, "earnings"):
                 raise core.UserError("درآمد قابل برداشت کافی نیست.")
@@ -368,12 +425,35 @@ class Platform(core.Store):
             row = self.one("SELECT * FROM withdrawals WHERE id = ? AND status = 'pending'", wid)
             if not row:
                 raise core.UserError("درخواست در انتظاری با این شماره نیست.")
-            self.db.execute("UPDATE withdrawals SET status = ? WHERE id = ?", ("paid" if approve else "rejected", wid))
+            self.db.execute("UPDATE withdrawals SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?",
+                            ("paid" if approve else "rejected", admin, int(time.time()), wid))
             if not approve:
                 self.post(row["bot_id"], row["user_id"], "earnings", row["amount"], "withdraw_rejected",
                           f"wd:{wid}", f"wd:{wid}:reject")
             self.audit(admin, "withdrawal", f"{wid} approve={approve}")
         return row
+
+    # ---------- اشتراک (مدیریت) و گزارش ----------
+    def extend_sub(self, sub_id, days, actor, now=None):
+        now = int(now or time.time())
+        if not self.db.execute("UPDATE subscriptions SET expires_at = MAX(expires_at, ?) + ? "
+                               "WHERE id = ? AND status = 'active'", (now, days * DAY, sub_id)).rowcount:
+            raise core.UserError("اشتراک فعالی با این شماره نیست.")
+        self.audit(actor, "sub_extend", f"{sub_id} +{days}d")
+
+    def cancel_sub(self, sub_id, actor):
+        """لغو بدون برگشت پول؛ برای برگشت پول از بازپرداخت خرید استفاده شود."""
+        if not self.db.execute("UPDATE subscriptions SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+                               (sub_id,)).rowcount:
+            raise core.UserError("اشتراک فعالی با این شماره نیست.")
+        self.audit(actor, "sub_cancel", sub_id)
+
+    def sales_between(self, start, end):
+        """(تعداد و مبلغ فروش، تعداد و مبلغ بازپرداخت) بر اساس زمان همان رویداد."""
+        sql = "SELECT COUNT(*) c, COALESCE(SUM(price),0) s FROM purchases WHERE {0} >= ? AND {0} < ?"
+        sold = self.one(sql.format("created_at"), start, end)
+        back = self.one(sql.format("refunded_at"), start, end)
+        return sold["c"], sold["s"], back["c"], back["s"]
 
     # ---------- سهمیه و دانلود ----------
     def active_subs(self, bot_id, user_id, now=None):

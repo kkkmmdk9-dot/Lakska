@@ -128,6 +128,8 @@ def profile_view(actor, bot_id, uid):
     if b.can(actor, "users.block") and uid != b.rs.OWNER_ID:
         buttons.append([Btn("رفع مسدودی" if blocked else "مسدود کردن در همه‌ی ربات‌ها",
                             callback_data=f"adm:blk:{bot_id}:{uid}:{int(not blocked)}")])
+    if b.can(actor, "finance.view") or b.can(actor, "plans.manage"):
+        buttons.append([Btn("💳 حساب مالی و اشتراک", callback_data=f"fin:u:{bot_id}:{uid}")])
     buttons.append([Btn("↩️ بازگشت", callback_data="adm:users:all:0")])
     return "\n".join(lines), buttons
 
